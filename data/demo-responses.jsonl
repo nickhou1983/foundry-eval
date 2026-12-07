@@ -1,0 +1,6 @@
+{"case_id":"even-sum","client":"cli","response":"{\"result\":6}","synthetic":true}
+{"case_id":"even-sum","client":"app","response":"{\"result\":10}","synthetic":true}
+{"case_id":"empty-average","client":"cli","response":"{\"error\":\"ValueError\"}","synthetic":true}
+{"case_id":"empty-average","client":"app","response":"{\"error\":\"ZeroDivisionError\"}","synthetic":true}
+{"case_id":"telemetry-unit","client":"cli","response":"{\"aiu\":2.5,\"cost_is_usd\":false}","synthetic":true}
+{"case_id":"telemetry-unit","client":"app","response":"答案如下：{\"aiu\":2.5,\"cost_is_usd\":false}","synthetic":true}
