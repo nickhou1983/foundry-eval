@@ -429,3 +429,33 @@ copilot --agent unit-test-generator -p '为 scripts/evaluate.py 中 read_jsonl �
 并输入同样的任务。如果当前会话未显示新增 Agent，重新打开项目会话后再检查；
 是否提供选择器取决于客户端版本。该文件是 Copilot Custom Agent 配置，
 不是 Foundry 托管 Agent，也不会自动创建云端资源。
+
+## Python 算法示例：带时间窗的车辆路径优化
+
+`vrptw.py` 是独立的 VRPTW 学习示例，使用遗传算法与局部搜索，
+仅依赖 Python 3.9+ 标准库，不调用 Foundry 或其他云服务。
+
+```bash
+python3 vrptw.py
+```
+
+`Customer(x, y, demand, ready, due, service)` 描述坐标、需求量、
+最早/最晚服务开始时间和服务耗时。客户列表索引 `0` 是仓库，
+其需求与服务耗时必须为零，时间窗表示仓库开放时间。
+距离采用欧氏距离，并假设行驶速度为 1；提前到达允许等待。
+
+调用 `solve_vrptw(customers, capacity=15)` 返回 `Solution`，
+包含不带仓库索引的客户路线 `routes` 和包含往返仓库的总距离 `distance`。
+算法确保每个客户访问一次、车辆容量和客户时间窗满足约束，
+且在仓库关闭前返回；单独配送也不可行的客户会触发 `ValueError`。
+
+优化目标按字典序比较：优先减少车辆数量，其次减少距离。
+通过 `population`、`generations` 和 `local_steps` 调整搜索规模，
+`seed` 控制随机种子。示例默认输出 4 辆车，总距离约为 87.53。
+车辆数量没有固定上限；贪心分车与启发式搜索不保证全局最优。
+
+相关离线测试：
+
+```bash
+python3 -m unittest discover -s tests -p 'test_vrptw.py' -v
+```
