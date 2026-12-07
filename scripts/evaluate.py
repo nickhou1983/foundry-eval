@@ -215,7 +215,7 @@ def submit(samples, model, output):
         print(f"Submitted run {run.id}; status={run.status}; record={output}")
 
 
-def fetch_results(record_path, output):
+def fetch_results(record_path, output, write_record=write_json):
     record = json.loads(Path(record_path).read_text(encoding="utf-8"))
     endpoint = os.environ.get("AZURE_AI_PROJECT_ENDPOINT", "")
     if record["endpoint"] != endpoint:
@@ -235,7 +235,7 @@ def fetch_results(record_path, output):
                     eval_id=record["eval_id"], run_id=record["run_id"]
                 )
             ]
-        write_json(output, report)
+        write_record(output, report)
         print(f"status={run.status}; results={output}; report_url={run.report_url}")
         if run.status in ("failed", "canceled"):
             raise RuntimeError(f"Foundry run ended in {run.status}: {run.error}")

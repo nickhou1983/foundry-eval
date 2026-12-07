@@ -183,7 +183,8 @@ def preview(path, trace_id, agent_name, policy=None, require_complete=False, tra
     return trace_record(agent_id, spans, trace_id, agent_name, policy, require_complete)
 
 
-def trace_record(agent_id, spans, trace_id, agent_name, policy=None, require_complete=False):
+def trace_record(agent_id, spans, trace_id, agent_name, policy=None, require_complete=False,
+                 invocation_scope=False):
     root = next(
         span for span, _, _ in spans
         if not span.get("parentSpanId")
@@ -192,7 +193,7 @@ def trace_record(agent_id, spans, trace_id, agent_name, policy=None, require_com
     observed_name = attribute_values(root["attributes"]).get("gen_ai.agent.name")
     if observed_name and observed_name != agent_name:
         raise ValueError(f"Trace belongs to agent {observed_name}, not {agent_name}")
-    report = completeness(spans, policy)
+    report = completeness(spans, policy, root_span_id=root["spanId"] if invocation_scope else None)
     if require_complete and not report["complete"]:
         raise ValueError("Trace content is incomplete: " + ", ".join(report["missing"]))
     return {
@@ -208,7 +209,7 @@ def trace_record(agent_id, spans, trace_id, agent_name, policy=None, require_com
     }
 
 
-def make_handler(output, policy=None):
+def make_handler(output, policy=None, on_trace=None, on_error=None):
     lock = Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -242,11 +243,17 @@ def make_handler(output, policy=None):
                             if policy is not None:
                                 os.fchmod(stream.fileno(), 0o600)
                             stream.write(json.dumps(clean, allow_nan=False) + "\n")
+                    if on_trace is not None:
+                        on_trace(clean)
                 # Metrics are acknowledged but not retained by this trace-only bridge.
             except (ValueError, KeyError, TypeError, AttributeError) as error:
+                if on_error is not None:
+                    on_error(type(error).__name__)
                 self.send_error(400, f"Invalid OTLP request ({type(error).__name__})")
                 return
             except OSError:
+                if on_error is not None:
+                    on_error("PersistenceError")
                 self.send_error(500, "Unable to persist trace")
                 return
             response = b"{}"
@@ -345,6 +352,7 @@ def upload(args, policy=None):
     record = trace_record(
         agent_id, entries, args.trace_id, args.agent_name, policy,
         require_complete=args.require_complete,
+        invocation_scope=getattr(args, "invocation_scope", False),
     )
 
     from azure.monitor.opentelemetry.exporter import AzureMonitorTraceExporter
@@ -352,13 +360,14 @@ def upload(args, policy=None):
     from opentelemetry.sdk.trace.export import SpanExportResult
 
     credential, project = get_cloud_client()
+    write_record = getattr(args, "write_record", write_json)
     record.update({
         "exported_span_count": 0, "ingestion_verified": False,
         "project_endpoint": os.environ["AZURE_AI_PROJECT_ENDPOINT"],
         "application_insights_resource_id": args.application_insights_resource_id,
     })
     record["trace_only"] = trace_only
-    write_json(args.output, record)
+    write_record(args.output, record)
     with credential, project:
         require_connection(project, args.application_insights_resource_id)
         if not trace_only:
@@ -382,9 +391,9 @@ def upload(args, policy=None):
                 if exporter.export(batch) != SpanExportResult.SUCCESS:
                     raise RuntimeError("Trace export failed; partial progress is saved, do not blindly retry")
                 record["exported_span_count"] += len(batch)
-                write_json(args.output, record)
+                write_record(args.output, record)
             record["uploaded"] = True
-            write_json(args.output, record)
+            write_record(args.output, record)
         finally:
             exporter.shutdown()
     print(f"Export accepted: trace {args.trace_id}; {len(entries)} spans. Stored ingestion is not yet verified.")

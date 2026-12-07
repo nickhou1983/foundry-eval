@@ -161,8 +161,46 @@ def content_attributes(items, policy):
     return result
 
 
-def completeness(entries, policy=None):
-    root = next(span for span, _, _ in entries if not span.get("parentSpanId"))
+def invocation_entries(entries, span_id):
+    """Select an invocation's evidence without borrowing nested agents' tools."""
+    indexed = {span["spanId"]: (span, resource, scope) for span, resource, scope in entries}
+    if span_id not in indexed:
+        raise ValueError("Invocation span is not present")
+    root = indexed[span_id][0]
+    values = {item["key"]: next(iter(item["value"].values())) for item in root["attributes"]}
+    if values.get("gen_ai.operation.name") != "invoke_agent":
+        raise ValueError("Selected span is not an invoke_agent")
+    selected = [indexed[span_id]]
+    for entry in entries:
+        span = entry[0]
+        if span["spanId"] == span_id:
+            continue
+        current, visited = span, set()
+        while current["spanId"] != span_id:
+            if current["spanId"] in visited:
+                raise ValueError("Cyclic invocation ancestry")
+            visited.add(current["spanId"])
+            metadata = {
+                item["key"]: next(iter(item["value"].values()))
+                for item in current["attributes"]
+            }
+            if metadata.get("gen_ai.operation.name") == "invoke_agent":
+                break
+            parent = current.get("parentSpanId")
+            if parent not in indexed:
+                break
+            current = indexed[parent][0]
+        if current["spanId"] == span_id:
+            selected.append(entry)
+    return selected
+
+
+def completeness(entries, policy=None, root_span_id=None):
+    if root_span_id is not None:
+        entries = invocation_entries(entries, root_span_id)
+        root = entries[0][0]
+    else:
+        root = next(span for span, _, _ in entries if not span.get("parentSpanId"))
     values = {item["key"]: next(iter(item["value"].values())) for item in root["attributes"]}
     inputs = json.loads(values.get("gen_ai.input.messages", "[]"))
     outputs = json.loads(values.get("gen_ai.output.messages", "[]"))
@@ -186,7 +224,12 @@ def completeness(entries, policy=None):
     if not isinstance(values.get("gen_ai.conversation.id"), str) or not values["gen_ai.conversation.id"].strip():
         missing.add("root_conversation_id_missing")
     calls, responses = {}, {}
-    for message in inputs + outputs:
+    evidence_inputs = inputs
+    if root_span_id is not None:
+        user_indices = [index for index, message in enumerate(inputs) if message["role"] == "user"]
+        if user_indices:
+            evidence_inputs = inputs[user_indices[-1] + 1:]
+    for message in evidence_inputs + outputs:
         for part in message["parts"]:
             kind = part["type"]
             if kind not in ("tool_call", "tool_call_response"):
@@ -211,13 +254,17 @@ def completeness(entries, policy=None):
         missing.add("tool_results_missing")
     if responses.keys() - calls.keys():
         missing.add("tool_calls_missing")
+    if root_span_id is not None and calls and not json.loads(values.get("gen_ai.tool.definitions", "[]")):
+        missing.add("tool_definitions_missing")
     tool_span_count = 0
+    tool_span_calls = set()
     for span, _, _ in entries:
         metadata = {item["key"]: next(iter(item["value"].values())) for item in span["attributes"]}
         if metadata.get("gen_ai.operation.name") != "execute_tool":
             continue
         tool_span_count += 1
         call_id = metadata.get("gen_ai.tool.call.id")
+        tool_span_calls.add(call_id)
         if not call_id:
             missing.add("tool_span_call_id_missing")
         elif call_id not in calls or call_id not in responses:
@@ -231,6 +278,8 @@ def completeness(entries, policy=None):
             ):
                 if key in metadata and json.loads(metadata[key]) != expected:
                     missing.add("tool_span_content_mismatch")
+    if root_span_id is not None and calls.keys() - tool_span_calls:
+        missing.add("tool_spans_missing")
     return {
         "complete": not missing,
         "missing": sorted(missing),
@@ -243,4 +292,51 @@ def completeness(entries, policy=None):
         "tool_result_count": len(responses),
         "tool_span_count": tool_span_count,
         "scope": "retained-root-evidence-not-runtime-policy-enforcement",
+    }
+
+
+def invocation_sample(entries, span_id, policy):
+    report = completeness(entries, policy, root_span_id=span_id)
+    if not report["complete"]:
+        raise ValueError("Invocation evidence incomplete: " + ", ".join(report["missing"]))
+    root = invocation_entries(entries, span_id)[0][0]
+    values = {item["key"]: next(iter(item["value"].values())) for item in root["attributes"]}
+    inputs = json.loads(values["gen_ai.input.messages"])
+    outputs = json.loads(values["gen_ai.output.messages"])
+    last_user = max(index for index, message in enumerate(inputs) if message["role"] == "user")
+
+    def messages(source):
+        result = []
+        for message in source:
+            content = []
+            converted = {"role": message["role"], "content": content}
+            for part in message["parts"]:
+                if part["type"] == "text":
+                    content.append({"type": "text", "text": part["content"]})
+                elif part["type"] == "tool_call":
+                    content.append({"type": "tool_call", "tool_call": {
+                        "id": part["id"], "type": "function",
+                        "function": {"name": part["name"], "arguments": part["arguments"]},
+                    }})
+                else:
+                    # A tool result message has one call ID in the evaluator schema.
+                    if "tool_call_id" in converted and converted["tool_call_id"] != part["id"]:
+                        raise ValueError("Multiple tool result IDs in one message are unsupported")
+                    converted["tool_call_id"] = part["id"]
+                    value = part["response"]
+                    content.append({"type": "tool_result", "tool_result": (
+                        value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                    )})
+            result.append(converted)
+        return result
+
+    tools = json.loads(values.get("gen_ai.tool.definitions", "[]"))
+    return {
+        "query": messages(inputs[:last_user + 1]),
+        "response": messages(inputs[last_user + 1:] + outputs),
+        "tool_definitions": [
+            {"type": "function", "function": {
+                key: value for key, value in tool.items() if key != "type"
+            }} for tool in tools
+        ],
     }

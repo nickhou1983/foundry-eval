@@ -399,6 +399,146 @@ python -m scripts.evaluate_trace results --wait
 真正的 coding-agent 评估还需独立执行代码测试、检查 diff 与工具调用证据；
 仅凭 Agent 声称“测试通过”不能作为验证证据。
 
+## 6. CLI 交互式：结束 Hook 与异步自动评估
+
+`scripts/auto_evaluate.py` 提供外部触发的自动评估，覆盖
+`unit-test-generator` 作为主 Agent 的每轮结束，以及作为子 Agent 的每次正常完成。
+**新建自动评估配置默认启用内容采集、内容上传和收费评估；启动 worker 后可能产生费用。**
+没有配置时 Hook 仍直接退出，不采集、不上传、不调用 Azure。
+Agent 的职责和禁止调用 Azure 的约束不变，认证和评估由独立 worker 执行。
+首版面向 macOS/Linux，不额外执行测试、修改代码或部署资源。
+
+```text
+agentStop / subagentStop
+  -> 本地 SQLite 事件队列（Hook 不联网、不等待评分）
+  -> worker 等待原生 trace 和完整证据
+     主 Agent：原生 trace 上传 -> 确认摄入 -> Foundry trace evaluation
+     子 Agent：隔离该调用的真实证据 -> Foundry precomputed dataset evaluation
+  -> 每次调用独立保存结果或明确错误，不阻塞下一轮
+```
+
+仓库级 Hook 在 `.github/hooks/agent-eval.json`。只保留经批准会话的事件元数据，
+丢弃 Hook 提供的提示、回答、错误正文和 transcript 路径，不读取 transcript 文件。
+关联依据是 CLI 提供的 `COPILOT_TRACEPARENT` 及实际 span 祖先链；
+**不假定 session ID、conversation ID、子 Agent ID 与 OTel ID 相等**。
+无上下文、错误归属或不完整证据会显示 `unscorable`，不会挑选“最近的 trace”。
+主轮次和子调用独立去重，同一父 trace 中的并行子调用按原生 span ID 区分。
+
+### A. 一次性明确授权
+
+先完成第 3 节的可选依赖和登录、第 5 节的 HTTPS 证书及主评估组配置。
+现有 `results/trace-evaluation-config.json` 必须包含项目、Agent 名、评估组、
+judge deployment 和已连接 Application Insights 的资源 ID。
+评估模型、内容上传和日志存储都可能产生费用。
+
+配置限定到**明确的 CLI 会话 UUID**，不会自动批准其他会话：
+
+```bash
+source .venv/bin/activate
+set -a; source .env; set +a
+SESSION_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+
+python -m scripts.auto_evaluate configure \
+  --session-id "$SESSION_ID"
+
+# 仅首次需要创建子调用的数据集评估组；这条命令会写入 Azure，但不运行 Agent。
+python -m scripts.auto_evaluate configure-child --allow-write
+```
+
+`configure` 本身只写本地配置，不联网；内容采集、内容上传和收费评估均默认为开启，
+无需再传 `--allow-content --allow-upload-content --allow-evaluate`（旧写法仍兼容）。
+可用 `--no-allow-upload-content` 关闭上传；关闭采集时应同时指定
+`--no-allow-content --no-allow-upload-content`，不允许关闭采集却允许上传内容。
+可用 `--no-allow-evaluate` 显式关闭收费评估。收费评估或任一内容开关关闭时，
+当前 worker 会拒绝启动整个自动评估链路，不提供单独的本地采集模式。
+这些开关不是脱敏功能或组织审批的替代。
+已有子评估组可在首次 `configure` 时用 `--child-eval-id <eval-id>` 指定；
+提交前会验证远端 schema、指标、字段映射和 judge deployment。
+
+新默认值不会自动更改已有配置，也不会改变第 5 节手动脚本的显式授权要求。
+配置不会覆盖现有文件。更换策略、项目或批准范围时使用新的状态目录并重新授权，
+例如先在两个终端均设置 `FOUNDRY_EVAL_STATE="$PWD/results/auto-eval-next"`。
+状态目录内配置、SQLite 数据库、过滤后的内容和调用产物收紧为本地用户权限；
+不要提交、分享或把整个目录挂载给不可信程序。配置中不保存密钥。
+
+### B. 双终端交互使用
+
+终端一准备上述 worker 环境，然后以前台进程启动：
+
+```bash
+python -m scripts.auto_evaluate worker \
+  --cert captures/otel-cert.pem --key captures/otel-key.pem
+```
+
+终端二使用**配置时同一个** `SESSION_ID`（从终端一复制其值），先检查接收端，
+再用第 5 节的 OTel 配置启动交互式 CLI，而不是 `-p`：
+
+```bash
+python3 -m scripts.auto_evaluate doctor --ca captures/otel-ca.pem
+
+env -u COPILOT_OTEL_FILE_EXPORTER_PATH \
+  COPILOT_OTEL_ENABLED=true \
+  COPILOT_OTEL_EXPORTER_TYPE=otlp-http \
+  OTEL_EXPORTER_OTLP_ENDPOINT=https://127.0.0.1:4318 \
+  OTEL_EXPORTER_OTLP_PROTOCOL=http/json \
+  OTEL_EXPORTER_OTLP_CERTIFICATE="$PWD/captures/otel-ca.pem" \
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY \
+  copilot --session-id "$SESSION_ID" --agent unit-test-generator
+```
+
+在 CLI 中用 `/env` 核对 Hook 已加载。仓库信任、组织策略或禁用 Hook 的设置可能
+阻止触发；`doctor` 检查本地配置、策略、Hook 文件与 HTTPS 可达性，**不能证明**
+运行时已触发 Hook、成功导出内容或云端评分可用。需在获准的无敏感任务上验证。
+有工具调用时还要求实际捕获工具定义；`SPAN_ONLY` 不是所有版本/策略下的充分条件。
+若出现 `tool_definitions_missing`，检查 CLI 的 `telemetry.capture.toolArguments`
+及组织策略，并在明确批准后配置。不要从本地工具说明补造缺失定义；
+已有的逐类内容设置可能覆盖环境变量。
+评估子 Agent 时，可不传 `--agent`，在同一个获准会话中要求主 Agent 调用
+`unit-test-generator`。不会自动增加工具权限。
+
+操作者只应将这个接收端配置给获准的 CLI 进程；它仅绑定回环地址，但不是经过身份认证的
+多用户采集服务，不能把它开放或共用于不可信本地进程。内容模式仍可能保存源码或凭据，
+allowlist 不是通用脱敏。结束后分别退出 CLI 和停止 worker，不会安装系统守护进程。
+
+### C. 结果与故障恢复
+
+```bash
+python -m scripts.auto_evaluate status
+python -m scripts.auto_evaluate retry <task-id>
+python -m scripts.auto_evaluate reconcile <task-id>
+```
+
+每次调用在 `results/auto-eval/tasks/<task-id>/` 保存独立快照、证据报告、上传记录、
+评估 run ID 和原始分页结果。`status` 显示任务、最近生命周期标记和采集拒绝诊断。
+`completed` 表示评分任务完成；`verdict=passed/not_passed` 才是明确的指标判定，
+无法证明云结果属于该调用时标记 `unscorable`，不把父 trace 汇总分冒充子调用或主调用分。
+主、子路径的证据范围不同，不混为一个总分。
+
+worker 使用单实例文件锁，SQLite 支持 Hook 并发入队。安全的结果/摄入读取错误有界退避重试；
+失败后可用 `retry` 继续安全阶段，每项任务最多三个失败尝试。已有 run ID 只查询结果。
+云端写入响应丢失、部分上传或 worker 在写入阶段退出时进入 `needs_reconciliation`，
+不会自动重复上传或创建收费评估。`reconcile` 仅查询并确认已存储 span 或唯一命名的 run；
+无法确认时保持待处理，不把“未查到”当作可以重试写入的证明。
+首次创建子评估组的响应丢失时，先人工核对远端，再用
+`configure-child --allow-write --adopt-id <confirmed-eval-id>` 验证并采用该记录，不重复创建。
+
+限制必须明确：
+
+- Hook 结束早于 OTel flush 是正常情况；worker 等待证据，超时记录无法评估。
+  原生 trace 摄入查询仍受既有 24 小时窗口限制，过期或已清理的数据不能恢复。
+- 子调用只提交自身实际捕获的策略、任务、回答和工具消息。不会用本地策略补造证据，
+  不上传整个父 trace 代替子调用。主路径保留真实父子结构，结果归属必须可核对。
+- 既有每属性 8 KiB、每 trace 2000 spans 等限制保持不变，超限不静默裁剪。
+  Hook 原始输入上限 10 MiB；接收拒绝和错误需要检查 `status` 与 CLI 的 Hook 警告。
+- worker 退出期间 Hook 仍可登记事件，但未成功导出的 trace 无法重建。异常退出可能只有
+  start/end/error 生命周期标记而没有可评分的结束事件；这些标记不代表评估通过。
+- “每次”指可观察的目标结束事件均有任务和明确状态，不承诺 Hook 被禁用、进程被强杀、
+  采集丢失或磁盘故障时无条件不丢失。元数据完整也不证明运行时未遗漏行为。
+
+自动化新增路径已通过离线队列、子进程 Hook、本地 HTTPS 和 mock 云端测试；
+**真实 CLI 的结束 Hook 上下文映射与子调用云端消息契约仍需获准的集成验收**。
+第 5 节的历史单次 trace Pass 不属于该自动化的验收结果。
+
 ## 参考与边界
 
 接口按 2026-12-07 查阅的官方文档编写；云端需要实际 Foundry 项目，
