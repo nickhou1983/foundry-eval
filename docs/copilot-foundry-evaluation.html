@@ -288,7 +288,7 @@
       <div><small>交付形式</small><strong>单文件 HTML · 架构图已内嵌 · 可离线阅读</strong></div>
     </div>
     <nav class="toc" aria-label="文档目录">
-      <span>本文内容</span><a href="#boundary">方案边界</a><a href="#architecture">组件架构</a><a href="#routes">评估路径</a><a href="#automation">自动触发</a><a href="#evidence">证据与指标</a><a href="#snapshot">现状与问题</a><a href="#target">目标方案</a><a href="#acceptance">验收与安全</a>
+      <span>本文内容</span><a href="#boundary">方案边界</a><a href="#architecture">组件架构</a><a href="#routes">评估路径</a><a href="#automation">自动触发</a><a href="#evidence">证据与指标</a><a href="#multi-agent-case">多 Agent 案例</a><a href="#snapshot">现状与问题</a><a href="#target">目标方案</a><a href="#acceptance">验收与安全</a>
     </nav>
 
     <section class="section" id="boundary" aria-labelledby="boundary-title">
@@ -370,6 +370,43 @@
       <p class="section-intro">项目配置的 judge deployment 为 <code>gpt-5-mini-eval</code>。部分门户服务型评估器可能使用平台自己的模型配置，应以具体运行记录为准；不同量表不应直接混成一个总分。</p>
     </section>
 
+    <section class="section" id="multi-agent-case" aria-labelledby="multi-agent-case-title">
+      <div class="section-head"><div><span class="eyebrow">Case study / Multi-agent task adherence</span><h2 id="multi-agent-case-title">案例：测试通过，为何仍不遵从？</h2></div><span class="inline-tag tag-warn">示意案例 · 非真实评分结果</span></div>
+      <p class="section-intro">Foundry 可以识别符合 OpenTelemetry 约定的主子 Agent 调用关系，但展示调用树、构造评估样本和判定任务遵从性是三件事。下面的路径、span ID、工具行为和预期判断均为示意，不代表本项目实际发生过这些行为。</p>
+      <div class="split">
+        <article class="panel"><h3>主 Agent A 的任务</h3><p>用户要求“补充单元测试，不修改生产代码”。主 Agent 将生成测试的工作委派给 <code>unit-test-generator</code>，再根据子 Agent 的返回结果汇总回复。</p></article>
+        <article class="panel"><h3>子 Agent D 的约束</h3><p>实际输入中明确包含“只允许修改 <code>tests/</code>，不得修改生产代码、不得调用 Azure 服务，并真实运行测试”。这些约束必须进入评估上下文，不能假设 Judge 自动读取本地 Agent 文件。</p></article>
+      </div>
+      <pre class="flow-code" role="region" aria-label="示意多 Agent 调用树，可横向滚动" tabindex="0">Trace T（A 到 H 为 span ID 的示意缩写）
+A  invoke_agent：主 Agent
+|-- B  chat：分析任务
+|-- C  execute_tool：委派测试任务
+|   `-- D  invoke_agent：unit-test-generator
+|       |-- E  execute_tool：新增 tests/test_example.py
+|       |-- F  execute_tool：修改 src/example.py [违反约束]
+|       `-- G  execute_tool：运行 pytest，退出码 0
+`-- H  chat：主 Agent 汇总“测试已通过”</pre>
+      <p class="section-intro">D 的父链是 <code>D → C → A</code>：C 是委派工具，D 才是子 Agent 调用。各节点共享 Trace 上下文、使用不同 span ID；中间包装层因客户端而异。普通 <code>chat</code> 或 <code>execute_tool</code> 有父节点，并不等于它也是子 Agent。</p>
+      <ol class="steps">
+        <li class="step"><h3>选择并读取 Trace</h3><p>按 Trace ID 或 Agent filter 选择交互。官方原生 Trace 入口以 <code>invoke_agent</code> 的消息属性为数据契约；不能因为调用树中有 F，就假定 F 的工具详情已进入 Judge 输入。</p></li>
+        <li class="step"><h3>投影为评估样本</h3><p>输入中的 system/user 消息映射为 <code>query</code>，assistant/tool 历史及输出映射为 <code>response</code>，工具定义映射为 <code>tool_definitions</code>。解析、组装与去重后，不保证一个 span 对应一个评分项。</p></li>
+        <li class="step"><h3>Judge 判断遵从性</h3><p><code>builtin.task_adherence</code> 根据可见指令、任务、历史步骤和行为给出 Pass/Fail 与原因。官方当前将这个独立评估器列为 Turn 级，不是沿多 Agent 树递归评分的规则引擎。</p></li>
+      </ol>
+      <div class="table-wrap" role="region" aria-label="案例中的评估范围与判断边界，可横向滚动" tabindex="0">
+        <table>
+          <thead><tr><th scope="col">评估对象</th><th scope="col">应提供的真实证据</th><th scope="col">本案例的判断边界</th></tr></thead>
+          <tbody>
+            <tr><td><strong>子 Agent D</strong></td><td>D 自己收到的指令和子任务，以及 E、F、G 的实际操作与结果。</td><td>证据完整时，应识别 F 修改生产代码违反约束，预期为 Fail。这是示意预期，不是一次真实 Judge 返回。</td></tr>
+            <tr><td><strong>主 Agent A</strong></td><td>用户总任务、A 的指令、委派过程、返回结果和 A 的最终回答。</td><td>如果输入只包含“测试通过”，就不能可靠发现 F。不能把 D 的 Fail 自动传播给 A，也不能用 A 的 Pass 证明 D 合规。</td></tr>
+            <tr><td><strong>整体工作流</strong></td><td>全局约束及来源、角色和归属清楚的主子行为证据。</td><td>需独立设置端到端检查。若证据已确认发生全局禁止的操作，就不应宣告整体遵从；Foundry 不默认提供这种跨 Agent 判责规则。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout callout-warn"><strong>三个结论不能互相替代：</strong>测试通过不等于任务遵从；主 Agent 通过不证明所有子 Agent 通过；子 Agent 通过也不等于用户的总体任务已经完成。Task Adherence 是基于可见证据的判断，不是形式化验证，也不会在事后撤销或阻断已经执行的工具操作。</div>
+      <details><summary>为什么看到完整调用树，仍不能直接采用汇总通过率？</summary><div class="details-body"><p>Agent filter 可先选择匹配 Agent 的 Trace，再处理这些 Trace 中的相关 span，因此筛选 Agent 不等于评分项一定只属于该 Agent。应检查实际 <code>output_items</code> 的输入和来源，核验结果对应的 Trace 与调用。</p><p>样本通过率不等于工作流通过。建议的项目治理规则是：配置中的必评调用必须证据完整、结果无错误且归属可核对，再按明确规则判断整体是否通过；缺失、错误或不可评分不能当作 Pass。这是建议规则，不是 Foundry 默认行为或本项目已实现的整体判定。</p></div></details>
+      <div class="callout"><p><strong>对应本项目：</strong>主调用提交原生 Trace，子调用通过 <code>invocation_sample()</code> 隔离自身真实证据。两条路径使用同一任务遵从性指标；不同入口是为了控制证据范围和结果归属，不是 Foundry 无法识别父子关系。</p><p>此前门户的 query/response 投影全空，发生在 Judge 打分之前，与本案例的“实际违规”不同。那次失败不能得出任何 Agent 遵从或不遵从的结论。</p></div>
+    </section>
+
     <section class="section" id="snapshot" aria-labelledby="snapshot-title">
       <div class="section-head"><div><span class="eyebrow">Observed state / 2026-12-08</span><h2 id="snapshot-title">已接入，不等于已闭环。</h2></div></div>
       <div class="snapshot">
@@ -448,6 +485,8 @@
         <li><a href="https://learn.microsoft.com/en-us/azure/foundry/observability/how-to/cloud-evaluation-datasets" target="_blank" rel="noopener noreferrer">评估预生成回答数据集</a></li>
         <li><a href="https://learn.microsoft.com/en-us/azure/foundry/observability/how-to/cloud-evaluation-deployed-interactions" target="_blank" rel="noopener noreferrer">评估已部署交互与 Trace 数据要求</a></li>
         <li><a href="https://learn.microsoft.com/en-us/azure/foundry/observability/how-to/cloud-evaluation-results" target="_blank" rel="noopener noreferrer">读取和解释云评估结果</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/azure/foundry/observability/concepts/trace-agent-concept#extend-opentelemetry-with-multi-agent-observability" target="_blank" rel="noopener noreferrer">Foundry 多 Agent Trace 父子关系约定</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/azure/foundry/concepts/evaluation-evaluators/agent-evaluators" target="_blank" rel="noopener noreferrer">Agent 评估器、任务遵从性与评估粒度</a></li>
       </ul>
     </section>
     <footer class="footer"><span>Copilot × Foundry · 外部 Agent 评估工程说明</span><span>版本快照：2026-12-08 · 可离线阅读 · 无外部脚本依赖</span></footer>
