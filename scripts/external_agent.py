@@ -13,7 +13,7 @@ import sys
 from threading import Lock
 
 from scripts.evaluate import ROOT, get_cloud_client, read_jsonl, write_json
-from scripts.trace_content import completeness, content_attributes, read_policy
+from scripts.trace_content import completeness, content_attributes, observability_entries, read_policy
 
 
 MAX_BODY = 4 * 1024 * 1024
@@ -81,7 +81,7 @@ def sanitize_otlp(payload, policy=None):
             "resource": {
                 "attributes": attributes(
                     resource.get("resource", {}).get("attributes", []),
-                    {"service.name", "service.version"},
+                    {"service.name", "service.version", "service.namespace"},
                 )
             },
             "scopeSpans": [],
@@ -289,7 +289,7 @@ def ensure_registration(project, name, agent_id, create=False):
             raise ValueError("External Agent is not registered; run register first")
         return project.agents.create_version(
             agent_name=name,
-            description="Copilot unit-test-generator; native OpenTelemetry identity.",
+            description=f"Copilot {name}; native OpenTelemetry identity.",
             definition=ExternalAgentDefinition(otel_agent_id=agent_id),
         )
     if current.definition.kind != "external" or current.definition.otel_agent_id != agent_id:
@@ -345,29 +345,41 @@ def readable_spans(entries):
 def upload(args, policy=None):
     if not args.allow_upload:
         raise ValueError("upload requires --allow-upload")
-    if policy is not None and not args.allow_upload_content:
+    load_policies = getattr(args, "policies", None) or policy
+    if load_policies is not None and not args.allow_upload_content:
         raise ValueError("Content upload also requires --allow-upload-content")
     trace_only = getattr(args, "trace_only", False)
-    agent_id, entries = load_trace(args.input, args.trace_id, policy, require_agent_id=not trace_only)
+    agent_id, entries = load_trace(args.input, args.trace_id, load_policies, require_agent_id=not trace_only)
     record = trace_record(
         agent_id, entries, args.trace_id, args.agent_name, policy,
         require_complete=args.require_complete,
         invocation_scope=getattr(args, "invocation_scope", False),
     )
 
+    endpoint = os.environ.get("AZURE_AI_PROJECT_ENDPOINT")
+    if not endpoint:
+        raise ValueError("AZURE_AI_PROJECT_ENDPOINT is required before uploading")
+    write_record = getattr(args, "write_record", write_json)
+    obs_entries, compacted_spans = observability_entries(entries)
+    record.update({
+        "exported_span_count": 0, "ingestion_verified": False,
+        "observability_compacted_span_count": compacted_spans,
+        "project_endpoint": endpoint,
+        "application_insights_resource_id": args.application_insights_resource_id,
+    })
+    record["trace_only"] = trace_only
+    write_record(args.output, record)
+    if getattr(args, "collector", None) is not None:
+        from scripts.collector import forward_entries
+
+        forward_entries(args.collector, obs_entries, record, args.output, write_record)
+        return
+
     from azure.monitor.opentelemetry.exporter import AzureMonitorTraceExporter
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SpanExportResult
 
     credential, project = get_cloud_client()
-    write_record = getattr(args, "write_record", write_json)
-    record.update({
-        "exported_span_count": 0, "ingestion_verified": False,
-        "project_endpoint": os.environ["AZURE_AI_PROJECT_ENDPOINT"],
-        "application_insights_resource_id": args.application_insights_resource_id,
-    })
-    record["trace_only"] = trace_only
-    write_record(args.output, record)
     with credential, project:
         require_connection(project, args.application_insights_resource_id)
         if not trace_only:
@@ -385,7 +397,7 @@ def upload(args, policy=None):
             disable_offline_storage=True, tracer_provider=TracerProvider(),
         )
         try:
-            spans = readable_spans(entries)
+            spans = readable_spans(obs_entries)
             for offset in range(0, len(spans), 100):
                 batch = spans[offset:offset + 100]
                 if exporter.export(batch) != SpanExportResult.SUCCESS:

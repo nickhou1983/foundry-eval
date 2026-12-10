@@ -23,6 +23,221 @@ class Solution:
         return len(self.routes), self.distance
 
 
+def summarize_solution(routes, customers, capacity):
+    """Return route_count, customer_count, and load_utilizations in a dict.
+
+    Routes use unique customer indices > 0; index 0 is the depot.
+    Empty routes count with 0.0 utilization; overloads may exceed 1.0.
+    Invalid numeric/index types raise TypeError; invalid values, duplicate
+    indices, or nonfinite loads/utilizations raise ValueError.
+    """
+    if isinstance(capacity, bool) or not isinstance(capacity, (int, float)):
+        raise TypeError("Capacity must be an int or float")
+    if (isinstance(capacity, float) and not isfinite(capacity)) or capacity <= 0:
+        raise ValueError("Capacity must be finite and positive")
+
+    customers = tuple(customers)
+    if not customers:
+        raise ValueError("At least a depot is required")
+    for customer in customers:
+        demand = customer.demand
+        if isinstance(demand, bool) or not isinstance(demand, (int, float)):
+            raise TypeError("Demand must be an int or float")
+        if (isinstance(demand, float) and not isfinite(demand)) or demand < 0:
+            raise ValueError("Demand must be finite and nonnegative")
+    if customers[0].demand != 0:
+        raise ValueError("Depot demand must be zero")
+
+    routes = tuple(tuple(route) for route in routes)
+    seen = set()
+    utilizations = []
+    for route in routes:
+        load = 0
+        for index in route:
+            if isinstance(index, bool) or not isinstance(index, int):
+                raise TypeError("Route indices must be integers")
+            if index <= 0 or index >= len(customers):
+                raise ValueError("Route index out of range")
+            if index in seen:
+                raise ValueError("Duplicate customer index")
+            seen.add(index)
+            try:
+                load += customers[index].demand
+            except OverflowError as error:
+                raise ValueError("Route load must be finite") from error
+            if isinstance(load, float) and not isfinite(load):
+                raise ValueError("Route load must be finite")
+        try:
+            utilization = load / capacity
+        except OverflowError as error:
+            raise ValueError("Route utilization must be finite") from error
+        if not isfinite(utilization):
+            raise ValueError("Route utilization must be finite")
+        utilizations.append(utilization)
+    return {
+        "route_count": len(routes),
+        "customer_count": len(seen),
+        "load_utilizations": utilizations,
+    }
+
+
+def inspect_route_timing(route, customers):
+    """Inspect service-start windows and depot return without changing inputs.
+
+    All customers' timing fields are validated, including unvisited customers.
+    Demand and depot service do not affect timing. Invalid types raise TypeError;
+    invalid values, indices, and nonfinite calculations raise ValueError.
+    """
+    customers = tuple(customers)
+    route = tuple(route)
+    if not customers:
+        raise ValueError("At least a depot is required")
+
+    def finite(value):
+        try:
+            value = float(value)
+        except OverflowError as error:
+            raise ValueError("Timing values must be finite") from error
+        if not isfinite(value):
+            raise ValueError("Timing values must be finite")
+        return value
+
+    timing = []
+    for customer in customers:
+        values = []
+        for field in ("x", "y", "ready", "due", "service"):
+            value = getattr(customer, field)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError("Timing fields must be ints or floats")
+            finite(value)
+            values.append(value)
+        if customer.service < 0 or customer.ready > customer.due:
+            raise ValueError("Invalid service or time window")
+        timing.append(tuple(values))
+
+    seen = set()
+    for index in route:
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError("Route indices must be integers")
+        if index <= 0 or index >= len(customers):
+            raise ValueError("Route index out of range")
+        if index in seen:
+            raise ValueError("Duplicate customer index")
+        seen.add(index)
+
+    if not route:
+        return {
+            "stops": [],
+            "return_time": float(timing[0][2]),
+            "total_wait": 0.0,
+            "feasible": True,
+        }
+
+    def distance(a, b):
+        try:
+            return finite(hypot(a[0] - b[0], a[1] - b[1]))
+        except OverflowError as error:
+            raise ValueError("Route distance must be finite") from error
+
+    depot = timing[0]
+    time, previous = finite(depot[2]), depot
+    stops, total_wait, feasible = [], 0.0, True
+    for index in route:
+        customer = timing[index]
+        arrival = finite(time + distance(customer, previous))
+        wait = max(0.0, finite(customer[2] - arrival))
+        start = finite(max(arrival, customer[2]))
+        finish = finite(start + customer[4])
+        total_wait = finite(total_wait + wait)
+        stops.append({
+            "customer": index,
+            "arrival": arrival,
+            "wait": wait,
+            "start": start,
+            "finish": finish,
+        })
+        feasible = feasible and start <= customer[3]
+        time, previous = finish, customer
+    return_time = finite(time + distance(previous, depot))
+    return {
+        "stops": stops,
+        "return_time": return_time,
+        "total_wait": total_wait,
+        "feasible": feasible and return_time <= depot[3],
+    }
+
+
+def compute_route_slack(route, customers):
+    """Return service-start and depot-return slacks without changing inputs.
+
+    Validate all customers' timing fields, but ignore demand and depot service
+    in the schedule. Invalid types raise TypeError; invalid values, indices,
+    and nonfinite calculations raise ValueError.
+    """
+    customers = tuple(customers)
+    route = tuple(route)
+    if not customers:
+        raise ValueError("At least a depot is required")
+
+    def finite(value):
+        try:
+            value = float(value)
+        except OverflowError as error:
+            raise ValueError("Timing values must be finite") from error
+        if not isfinite(value):
+            raise ValueError("Timing values must be finite")
+        return value
+
+    for customer in customers:
+        for field in ("x", "y", "ready", "due", "service"):
+            value = getattr(customer, field)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError("Timing fields must be ints or floats")
+            finite(value)
+        if customer.service < 0 or customer.ready > customer.due:
+            raise ValueError("Invalid service or time window")
+
+    seen = set()
+    for index in route:
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError("Route indices must be integers")
+        if index <= 0 or index >= len(customers):
+            raise ValueError("Route index out of range")
+        if index in seen:
+            raise ValueError("Duplicate customer index")
+        seen.add(index)
+
+    def distance(a, b):
+        return finite(hypot(a.x - b.x, a.y - b.y))
+
+    depot = customers[0]
+    slacks = []
+    try:
+        if not route:
+            # Subtract before float conversion to preserve small integer gaps.
+            depot_slack = finite(depot.due - depot.ready)
+        else:
+            time, previous = finite(depot.ready), depot
+            for index in route:
+                customer = customers[index]
+                arrival = finite(time + distance(previous, customer))
+                start = finite(max(arrival, customer.ready))
+                time = finite(start + customer.service)
+                slacks.append(finite(customer.due - start))
+                previous = customer
+            return_time = finite(time + distance(previous, depot))
+            depot_slack = finite(depot.due - return_time)
+    except OverflowError as error:
+        raise ValueError("Route calculations must be finite") from error
+    min_slack = min(slacks + [depot_slack])
+    return {
+        "customer_slacks": slacks,
+        "depot_slack": depot_slack,
+        "min_slack": min_slack,
+        "feasible": min_slack >= 0,
+    }
+
+
 def solve_vrptw(customers, capacity, population=60, generations=120,
                 local_steps=8, seed=42):
     """customers[0] is the depot; time windows constrain service start."""

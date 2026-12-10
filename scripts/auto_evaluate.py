@@ -16,10 +16,11 @@ import time
 from types import SimpleNamespace
 from uuid import UUID
 
-from scripts.evaluate import ROOT, fetch_results, get_cloud_client
+from scripts.evaluate import ROOT, equal_json, fetch_results, get_cloud_client
 from scripts.evaluate_trace import evaluation_payload, verify_ingestion
 from scripts.external_agent import (
-    attribute_values, flatten, hex_id, load_trace, make_handler, require_connection, upload,
+    attribute_values, ensure_registration, flatten, hex_id, load_trace, make_handler,
+    require_connection, upload,
 )
 from scripts.trace_content import completeness, invocation_sample, read_policy
 
@@ -40,6 +41,10 @@ class AutomationError(ValueError):
 
 class UnscorableError(AutomationError):
     """A completed evaluation cannot be attributed or interpreted safely."""
+
+
+class RateLimitedEvalError(AutomationError):
+    """A cloud evaluation run hit transient model token rate limits (HTTP 429)."""
 
 
 def digest(value):
@@ -70,6 +75,33 @@ def configuration(state):
     return json.loads((state / "config.json").read_text(encoding="utf-8"))
 
 
+def main_agent_name(config):
+    return config.get("main_agent_name") or AGENT
+
+
+def child_agent_name(config):
+    return config.get("child_agent_name") or main_agent_name(config)
+
+
+def route_policy(config, route="main"):
+    if route == "child" and config.get("child_policy_file"):
+        return read_policy(config["child_policy_file"])
+    return read_policy(config["policy_file"])
+
+
+def all_policies(config):
+    primary = route_policy(config, "main")
+    secondary = route_policy(config, "child")
+    return (primary,) if primary.sha256 == secondary.sha256 else (primary, secondary)
+
+
+def target_policies_by_agent(config):
+    return {
+        main_agent_name(config): route_policy(config, "main"),
+        child_agent_name(config): route_policy(config, "child"),
+    }
+
+
 def authorized(config):
     if not all(config.get(key) is True for key in ("allow_content", "allow_upload_content", "allow_evaluate")):
         raise AutomationError(
@@ -77,11 +109,26 @@ def authorized(config):
         )
     if read_policy(config["policy_file"]).sha256 != config["policy_sha256"]:
         raise AutomationError("Policy changed; configure and authorize again")
+    if "child_policy_file" in config or "child_policy_sha256" in config:
+        if not config.get("child_policy_file") or not config.get("child_policy_sha256"):
+            raise AutomationError("Child policy configuration incomplete")
+        if read_policy(config["child_policy_file"]).sha256 != config["child_policy_sha256"]:
+            raise AutomationError("Child policy changed; configure and authorize again")
     if config["version"] != digest({key: value for key, value in config.items() if key != "version"}):
         raise AutomationError("Configuration changed without explicit reconfiguration")
     if os.environ.get("AZURE_AI_PROJECT_ENDPOINT") != config["endpoint"]:
         raise AutomationError("Worker project endpoint differs from the authorized project")
+    if config.get("upload_transport", "sdk") not in ("sdk", "collector"):
+        raise AutomationError("Unknown upload transport")
+    if config.get("upload_transport") == "collector" and not isinstance(config.get("collector"), dict):
+        raise AutomationError("Collector transport configuration missing")
+    if config.get("evaluation_mode", "trace") not in ("trace", "jsonl_dual_track"):
+        raise AutomationError("Unknown evaluation mode")
     return config
+
+
+def evaluation_mode(config):
+    return config.get("evaluation_mode", "trace")
 
 
 @contextmanager
@@ -171,7 +218,13 @@ def enqueue(state, event, payload, traceparent=None):
             (event_id, event, json.dumps(clean), now),
         )
         if event in ("agentStop", "subagentStop"):
-            ignored = event == "subagentStop" and clean.get("agentName") != AGENT
+            target_child = child_agent_name(config)
+            reported_agent = clean.get("agentType") or clean.get("agentName")
+            ignored = (
+                event == "subagentStop"
+                and reported_agent != target_child
+                and clean.get("agentName") != target_child
+            )
             connection.execute(
                 "INSERT OR IGNORE INTO tasks(id,event_id,session_id,status,created,updated,reason) "
                 "VALUES (?,?,?,?,?,?,?)",
@@ -208,8 +261,46 @@ def entries_for(state, trace_id):
         )]
 
 
-def resolve(event, entries):
-    trace_id, context_id = trace_context(event["payload"].get("traceparent"))
+def _is_descendant_span(span, ancestor_id, indexed):
+    current, visited = span, set()
+    while current.get("parentSpanId"):
+        if current["spanId"] in visited:
+            raise AutomationError("Cyclic native span ancestry")
+        visited.add(current["spanId"])
+        parent_id = current.get("parentSpanId")
+        if parent_id == ancestor_id:
+            return True
+        if parent_id not in indexed:
+            return False
+        current = indexed[parent_id][0]
+    return False
+
+
+def _parent_task_agent_type(span, indexed):
+    parent_id = span.get("parentSpanId")
+    visited = set()
+    while parent_id and parent_id in indexed and parent_id not in visited:
+        visited.add(parent_id)
+        parent = indexed[parent_id][0]
+        meta = attribute_values(parent["attributes"])
+        if meta.get("gen_ai.operation.name") == "invoke_agent":
+            break
+        if meta.get("gen_ai.operation.name") == "execute_tool" and "gen_ai.tool.call.arguments" in meta:
+            try:
+                raw_args = json.loads(meta["gen_ai.tool.call.arguments"])
+                if isinstance(raw_args, str):
+                    raw_args = json.loads(raw_args)
+                if isinstance(raw_args, dict) and isinstance(raw_args.get("agent_type"), str):
+                    return raw_args["agent_type"]
+            except ValueError:
+                pass
+        parent_id = parent.get("parentSpanId")
+    return None
+
+
+def resolve(event, entries, main_agent=AGENT, child_agent=None):
+    payload = event["payload"]
+    trace_id, context_id = trace_context(payload.get("traceparent"))
     indexed = {entry[0]["spanId"]: entry for entry in entries}
     if context_id not in indexed:
         return None
@@ -226,10 +317,51 @@ def resolve(event, entries):
             return None
         current = indexed[parent][0]
     child = event["event"] == "subagentStop"
+    target = (child_agent or main_agent) if child else main_agent
+    if child and not current.get("parentSpanId"):
+        reported = payload.get("agentType") or payload.get("agentName")
+        if reported and reported != target and payload.get("agentName") != target:
+            return {"ignored": True}
+        candidates = []
+        for span, _, _ in entries:
+            if not span.get("parentSpanId"):
+                continue
+            meta = attribute_values(span["attributes"])
+            if meta.get("gen_ai.operation.name") != "invoke_agent":
+                continue
+            if not _is_descendant_span(span, current["spanId"], indexed):
+                continue
+            if meta.get("gen_ai.agent.name") == target or _parent_task_agent_type(span, indexed) == target:
+                candidates.append(span)
+        if not candidates:
+            return None
+        hook_ts = payload.get("timestamp")
+        if isinstance(hook_ts, int) and hook_ts >= 1_000_000_000_000:
+            windowed = [
+                span for span in candidates
+                if (int(span["startTimeUnixNano"]) / 1_000_000 - 10_000
+                    <= hook_ts
+                    <= int(span["endTimeUnixNano"]) / 1_000_000 + 30_000)
+                and abs(int(span["endTimeUnixNano"]) / 1_000_000 - hook_ts) <= 30_000
+            ]
+            if not windowed:
+                return None
+            selected_span = min(
+                windowed,
+                key=lambda span: (abs(int(span["endTimeUnixNano"]) / 1_000_000 - hook_ts), span["spanId"]),
+            )
+        else:
+            selected_span = min(
+                candidates,
+                key=lambda span: (abs(int(span["endTimeUnixNano"]) - int(hook_ts or 0)), span["spanId"]),
+            )
+        return {"trace_id": trace_id, "span_id": selected_span["spanId"], "route": "child"}
     if child != bool(current.get("parentSpanId")):
         raise AutomationError("Hook context does not identify the expected main/child invocation")
-    if values.get("gen_ai.agent.name") != AGENT:
-        if not child and values.get("gen_ai.agent.name"):
+    if values.get("gen_ai.agent.name") != target and not (
+        child and _parent_task_agent_type(current, indexed) == target
+    ):
+        if values.get("gen_ai.agent.name"):
             return {"ignored": True}
         raise AutomationError("Native invocation does not identify the target agent")
     # The native hook context is the association proof, not a guessed equality
@@ -237,9 +369,23 @@ def resolve(event, entries):
     return {"trace_id": trace_id, "span_id": current["spanId"], "route": "child" if child else "main"}
 
 
-def child_evaluation_payload(model):
+DATASET_EVALUATOR_SPECS = (
+    ("task_adherence", "builtin.task_adherence", ("query", "response", "tool_definitions")),
+    ("task_completion", "builtin.task_completion", ("query", "response", "tool_definitions")),
+    ("intent_resolution", "builtin.intent_resolution", ("query", "response", "tool_definitions")),
+    ("tool_use_quality", "builtin.tool_use_quality", ("query", "response", "tool_definitions")),
+    ("tool_call_accuracy", "builtin.tool_call_accuracy", ("query", "response", "tool_definitions")),
+    ("tool_selection", "builtin.tool_selection", ("query", "response", "tool_definitions")),
+    ("tool_input_accuracy", "builtin.tool_input_accuracy", ("query", "response", "tool_definitions")),
+    ("tool_call_success", "builtin.tool_call_success", ("response", "tool_definitions")),
+    ("tool_output_utilization", "builtin.tool_output_utilization", ("query", "response", "tool_definitions")),
+)
+CORE_DATASET_EVALUATORS = frozenset({"task_adherence", "task_completion", "intent_resolution"})
+
+
+def dataset_evaluation_payload(name, model):
     return {
-        "name": "unit-test-generator-child-task-adherence",
+        "name": name,
         "data_source_config": {"type": "custom", "item_schema": {
             "type": "object",
             "properties": {
@@ -249,19 +395,46 @@ def child_evaluation_payload(model):
             },
             "required": ["query", "response", "tool_definitions", "trace_id", "span_id"],
         }},
-        "testing_criteria": [{
-            "type": "azure_ai_evaluator", "name": "task_adherence",
-            "evaluator_name": "builtin.task_adherence",
-            "initialization_parameters": {"deployment_name": model},
-            "data_mapping": {key: "{{item." + key + "}}"
-                             for key in ("query", "response", "tool_definitions")},
-        }],
+        "testing_criteria": [
+            {
+                "type": "azure_ai_evaluator",
+                "name": criterion_name,
+                "evaluator_name": evaluator_name,
+                "initialization_parameters": {"deployment_name": model},
+                "data_mapping": {key: "{{item." + key + "}}" for key in mapped_keys},
+            }
+            for criterion_name, evaluator_name, mapped_keys in DATASET_EVALUATOR_SPECS
+        ],
     }
 
 
-def check_group(client, eval_id, route, model):
-    expected = evaluation_payload(model) if route == "main" else child_evaluation_payload(model)
+def main_dataset_evaluation_payload(model, agent_name=AGENT):
+    return dataset_evaluation_payload(f"{agent_name}-main-agentic-suite", model)
+
+
+def child_evaluation_payload(model, agent_name=AGENT):
+    return dataset_evaluation_payload(f"{agent_name}-child-agentic-suite", model)
+
+
+def check_group(client, eval_id, route, model, mode="trace"):
+    if route == "child":
+        expected = child_evaluation_payload(model)
+    elif mode == "jsonl_dual_track":
+        expected = main_dataset_evaluation_payload(model)
+    else:
+        expected = evaluation_payload(model)
     actual = client.evals.retrieve(eval_id=eval_id).model_dump(mode="json")
+    source = actual.get("data_source_config")
+    if expected["data_source_config"]["type"] == "custom" and isinstance(source, dict):
+        schemas = [source[key] for key in ("schema", "schema_") if source.get(key) is not None]
+        if schemas:
+            schema = schemas[0]
+            if (not isinstance(schema, dict) or not isinstance(schema.get("item"), dict)
+                    or any(not equal_json(schema, other) for other in schemas[1:])
+                    or (source.get("item_schema")
+                        and not equal_json(source["item_schema"], schema["item"]))):
+                raise AutomationError("Remote evaluation group has conflicting custom schemas")
+            actual = {**actual, "data_source_config": {**source, "item_schema": schema["item"]}}
 
     def contains(value, required):
         if isinstance(required, dict):
@@ -305,27 +478,253 @@ def configure(args):
     print("Local configuration saved. No Azure request made; use configure-child for a new dataset eval group.")
 
 
+def expire_stale_waiting_tasks(state, now=None):
+    cutoff = (time.time() if now is None else now) - 600
+    with database(state) as connection:
+        stale = connection.execute(
+            "SELECT id FROM tasks WHERE status='waiting_trace' AND created<=?",
+            (cutoff,),
+        ).fetchall()
+    for row in stale:
+        update(state, row["id"], "unscorable", "trace_or_native_context_not_received")
+    return len(stale)
+
+
+def require_idle_tasks(state):
+    with database(state) as connection:
+        if connection.execute(
+            "SELECT 1 FROM tasks WHERE status NOT IN ('completed','unscorable','ignored') LIMIT 1",
+        ).fetchone():
+            raise AutomationError("Resolve unfinished tasks before reconfiguring evaluation")
+
+
+def configure_dual_track(state, allow_write, adopt_id=None):
+    if not allow_write:
+        raise AutomationError("Configuring dual-track evaluation requires --allow-write")
+    with worker_lock(state):
+        config = authorized(configuration(state))
+        if evaluation_mode(config) == "jsonl_dual_track":
+            raise AutomationError("Dual-track evaluation already configured; no configuration overwritten")
+        if config.get("dual_track_creation") and not adopt_id:
+            raise AutomationError("Dual-track creation needs reconciliation; pass --adopt-id")
+        expire_stale_waiting_tasks(state)
+        require_idle_tasks(state)
+        backup = state / "config-before-dual-track.json"
+        if not backup.exists():
+            save(backup, config)
+        credential, project = get_cloud_client()
+        with credential, project, project.get_openai_client() as client:
+            require_connection(project, config["application_insights_resource_id"])
+            if config.get("child_eval_id"):
+                check_group(client, config["child_eval_id"], "child", config["model"], mode="jsonl_dual_track")
+            config["dual_track_creation"] = "creating"
+            config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+            save(state / "config.json", config)
+            if adopt_id:
+                main_id = adopt_id
+            else:
+                evaluation = client.evals.create(**main_dataset_evaluation_payload(config["model"]))
+                main_id = evaluation.id
+            config["main_candidate_id"] = main_id
+            config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+            save(state / "config.json", config)
+            check_group(client, main_id, "main", config["model"], mode="jsonl_dual_track")
+        config.pop("main_candidate_id", None)
+        config.update(
+            legacy_trace_eval_id=config["main_eval_id"],
+            main_eval_id=main_id,
+            evaluation_mode="jsonl_dual_track",
+            dual_track_creation="created",
+        )
+        config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+        save(state / "config.json", config)
+    print(f"Dual-track evaluation configured (main_eval_id={main_id}); previous config backed up. No agent invoked.")
+
+
+def _group_matches_current_suite(client, eval_id, route, model, mode):
+    try:
+        check_group(client, eval_id, route, model, mode=mode)
+        return True
+    except AutomationError as error:
+        if "does not match the authorized schema, evaluator and model" in str(error):
+            return False
+        raise
+
+
+def configure_evaluators(state, allow_write, adopt_main_id=None, adopt_child_id=None):
+    if not allow_write:
+        raise AutomationError("Upgrading evaluation groups requires --allow-write")
+    with worker_lock(state):
+        config = authorized(configuration(state))
+        mode = evaluation_mode(config)
+        if mode != "jsonl_dual_track":
+            raise AutomationError("Run configure-dual-track --allow-write first before upgrading dataset evaluators")
+        if config.get("evaluator_suite_creation") == "creating" and not (adopt_main_id or adopt_child_id):
+            raise AutomationError("Evaluator suite upgrade needs reconciliation; pass --adopt-main-id/--adopt-child-id")
+        expire_stale_waiting_tasks(state)
+        require_idle_tasks(state)
+        credential, project = get_cloud_client()
+        with credential, project, project.get_openai_client() as client:
+            require_connection(project, config["application_insights_resource_id"])
+            main_matches = (
+                False if adopt_main_id
+                else _group_matches_current_suite(client, config["main_eval_id"], "main", config["model"], mode)
+            )
+            has_child = bool(config.get("child_eval_id"))
+            child_matches = (
+                (False if adopt_child_id
+                 else _group_matches_current_suite(client, config["child_eval_id"], "child", config["model"], mode))
+                if has_child else True
+            )
+            if main_matches and child_matches:
+                raise AutomationError("Evaluation groups already match current evaluator suite; no configuration overwritten")
+            backup = state / "config-before-evaluator-suite.json"
+            if not backup.exists():
+                save(backup, config)
+            old_main_id = config["main_eval_id"]
+            old_child_id = config.get("child_eval_id")
+            config["evaluator_suite_creation"] = "creating"
+            config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+            save(state / "config.json", config)
+            main_id = old_main_id
+            if not main_matches:
+                main_id = adopt_main_id or client.evals.create(
+                    **main_dataset_evaluation_payload(config["model"], main_agent_name(config))
+                ).id
+                config["main_suite_candidate_id"] = main_id
+                config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+                save(state / "config.json", config)
+                check_group(client, main_id, "main", config["model"], mode=mode)
+            child_id = old_child_id
+            if has_child and not child_matches:
+                child_id = adopt_child_id or client.evals.create(
+                    **child_evaluation_payload(config["model"], child_agent_name(config))
+                ).id
+                config["child_suite_candidate_id"] = child_id
+                config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+                save(state / "config.json", config)
+                check_group(client, child_id, "child", config["model"], mode=mode)
+        config.pop("main_suite_candidate_id", None)
+        config.pop("child_suite_candidate_id", None)
+        if main_id != old_main_id:
+            config["previous_main_eval_id"] = old_main_id
+            config["main_eval_id"] = main_id
+        if has_child and child_id != old_child_id:
+            config["previous_child_eval_id"] = old_child_id
+            config["child_eval_id"] = child_id
+        config["evaluator_suite_creation"] = "created"
+        config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+        save(state / "config.json", config)
+    print(
+        f"Evaluator suite configured ({len(DATASET_EVALUATOR_SPECS)} evaluators; "
+        f"main_eval_id={main_id}, child_eval_id={child_id}). No agent invoked."
+    )
+
+
+def configure_multi_agent(args):
+    if not args.allow_write:
+        raise AutomationError("Configuring multi-agent evaluation requires --allow-write")
+    main_pol = read_policy(args.main_policy_file)
+    child_pol = read_policy(args.child_policy_file)
+    for label, name in (("main", args.main_agent), ("child", args.child_agent)):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name):
+            raise AutomationError(f"Invalid {label} agent name: {name}")
+    with worker_lock(args.state):
+        config = authorized(configuration(args.state))
+        mode = evaluation_mode(config)
+        if mode != "jsonl_dual_track":
+            raise AutomationError("Run configure-dual-track --allow-write before configure-multi-agent")
+        expire_stale_waiting_tasks(args.state)
+        require_idle_tasks(args.state)
+        backup = args.state / "config-before-multi-agent.json"
+        if not backup.exists():
+            save(backup, config)
+        credential, project = get_cloud_client()
+        with credential, project, project.get_openai_client() as client:
+            require_connection(project, config["application_insights_resource_id"])
+            ensure_registration(project, args.main_agent, args.main_agent, create=True)
+            ensure_registration(project, args.child_agent, args.child_agent, create=True)
+            main_id = args.adopt_main_id or client.evals.create(
+                **main_dataset_evaluation_payload(config["model"], args.main_agent)
+            ).id
+            check_group(client, main_id, "main", config["model"], mode=mode)
+            child_id = args.adopt_child_id or client.evals.create(
+                **child_evaluation_payload(config["model"], args.child_agent)
+            ).id
+            check_group(client, child_id, "child", config["model"], mode=mode)
+        config["previous_main_eval_id"] = config["main_eval_id"]
+        if config.get("child_eval_id"):
+            config["previous_child_eval_id"] = config["child_eval_id"]
+        config.update(
+            main_agent_name=args.main_agent,
+            child_agent_name=args.child_agent,
+            policy_file=str(args.main_policy_file.resolve()),
+            policy_sha256=main_pol.sha256,
+            child_policy_file=str(args.child_policy_file.resolve()),
+            child_policy_sha256=child_pol.sha256,
+            main_eval_id=main_id,
+            child_eval_id=child_id,
+            multi_agent_creation="created",
+        )
+        config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+        save(args.state / "config.json", config)
+    print(
+        f"Multi-agent evaluation configured (main={args.main_agent} -> {main_id}, "
+        f"child={args.child_agent} -> {child_id}). No agent invoked."
+    )
+
+
 def configure_child(state, allow_write, adopt_id=None):
-    config = authorized(configuration(state))
     if not allow_write:
         raise AutomationError("Creating a child evaluation group requires --allow-write")
-    if config.get("child_eval_id") or (config.get("child_creation") and not adopt_id):
-        raise AutomationError("Child group already configured or creation needs reconciliation")
-    config["child_creation"] = "creating"
-    config["version"] = digest({key: value for key, value in config.items() if key != "version"})
-    save(state / "config.json", config)
-    credential, project = get_cloud_client()
-    with credential, project, project.get_openai_client() as client:
-        if adopt_id:
-            check_group(client, adopt_id, "child", config["model"])
-            child_id = adopt_id
-        else:
-            evaluation = client.evals.create(**child_evaluation_payload(config["model"]))
-            child_id = evaluation.id
-    config.update(child_eval_id=child_id, child_creation="created")
-    config["version"] = digest({key: value for key, value in config.items() if key != "version"})
-    save(state / "config.json", config)
+    with worker_lock(state):
+        config = authorized(configuration(state))
+        require_idle_tasks(state)
+        if config.get("child_eval_id") or (config.get("child_creation") and not adopt_id):
+            raise AutomationError("Child group already configured or creation needs reconciliation")
+        credential, project = get_cloud_client()
+        with credential, project, project.get_openai_client() as client:
+            require_connection(project, config["application_insights_resource_id"])
+            config["child_creation"] = "creating"
+            config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+            save(state / "config.json", config)
+            if adopt_id:
+                child_id = adopt_id
+            else:
+                evaluation = client.evals.create(**child_evaluation_payload(config["model"]))
+                child_id = evaluation.id
+            config["child_candidate_id"] = child_id
+            config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+            save(state / "config.json", config)
+            check_group(client, child_id, "child", config["model"])
+        config.pop("child_candidate_id")
+        config.update(child_eval_id=child_id, child_creation="created")
+        config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+        save(state / "config.json", config)
     print("Child evaluation group saved; no agent invoked.")
+
+
+def configure_collector(args):
+    from scripts.collector import ENDPOINT, client_context
+
+    settings = {
+        "endpoint": ENDPOINT, "ca_file": str(args.ca.resolve()),
+        "client_cert": str(args.client_cert.resolve()), "client_key": str(args.client_key.resolve()),
+    }
+    client_context(settings)
+    with worker_lock(args.state):
+        config = authorized(configuration(args.state))
+        if config.get("upload_transport") == "collector":
+            raise AutomationError("Collector already configured; no configuration overwritten")
+        require_idle_tasks(args.state)
+        backup = args.state / "config-before-collector.json"
+        if backup.exists():
+            raise AutomationError("Collector migration backup exists; no configuration overwritten")
+        save(backup, config)
+        config.update(upload_transport="collector", collector=settings)
+        config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+        save(args.state / "config.json", config)
+    print("Collector upload transport configured; previous configuration backed up. No trace replayed.")
 
 
 def snapshot(state, task, entries):
@@ -339,9 +738,35 @@ def snapshot(state, task, entries):
     return directory
 
 
-def result_verdict(report, task, invocation_count):
+def _report_has_rate_limit(report):
+    markers = ("ratelimiterror", "rate_limit_exceeded", "too_many_requests", "error code: 429")
+    for item in report.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        for result in item.get("results", []):
+            if not isinstance(result, dict):
+                continue
+            blob = json.dumps(
+                {"error": result.get("error"), "sample_error": (result.get("sample") or {}).get("error")},
+                ensure_ascii=False,
+            ).lower()
+            if any(marker in blob for marker in markers):
+                return True
+    return False
+
+
+def _archive_run_files(directory, suffix):
+    for stem in ("run", "results"):
+        source = directory / f"{stem}.json"
+        if source.exists():
+            source.replace(directory / f"{stem}-{suffix}.json")
+
+
+def result_verdict(report, task, invocation_count, mode="trace"):
     if report["run"]["status"] != "completed":
         raise AutomationError("Evaluation has not completed")
+    if _report_has_rate_limit(report):
+        raise RateLimitedEvalError("evaluator_rate_limited")
     if (report["run"].get("result_counts") or {}).get("errored", 0):
         raise UnscorableError("evaluator_returned_errors")
     matches = []
@@ -361,17 +786,40 @@ def result_verdict(report, task, invocation_count):
         matches.append(item)
     if len(matches) != 1:
         raise UnscorableError("cloud_invocation_attribution_unverified")
-    results = [result for result in matches[0].get("results", [])
-               if result.get("name") == "task_adherence"]
-    if (len(results) != 1 or type(results[0].get("passed")) is not bool
-            or results[0].get("error") or results[0].get("status") in ("error", "failed")):
-        raise UnscorableError("task_adherence_verdict_missing_or_errored")
-    return "passed" if results[0]["passed"] else "not_passed"
+    expected = (
+        tuple(name for name, _, _ in DATASET_EVALUATOR_SPECS)
+        if (task["route"] == "child" or mode == "jsonl_dual_track")
+        else ("task_adherence",)
+    )
+    expected_set = set(expected)
+    required_core = tuple(name for name in expected if name in CORE_DATASET_EVALUATORS)
+    by_key = {}
+    for result in matches[0].get("results", []):
+        if not isinstance(result, dict):
+            raise UnscorableError("evaluator_verdict_missing_or_errored")
+        name = result.get("name")
+        metric = result.get("metric") or name
+        if name not in expected_set or not isinstance(metric, str) or (name, metric) in by_key:
+            raise UnscorableError("evaluator_verdict_missing_or_errored")
+        if result.get("error") or result.get("status") in ("error", "failed"):
+            raise UnscorableError("evaluator_returned_errors")
+        passed = result.get("passed")
+        if passed is not None and type(passed) is not bool:
+            raise UnscorableError("evaluator_verdict_missing_or_errored")
+        by_key[(name, metric)] = result
+    for name in required_core:
+        primary = by_key.get((name, name))
+        if primary is None or type(primary.get("passed")) is not bool:
+            raise UnscorableError(f"{name}_verdict_missing_or_errored")
+    primary_results = [by_key[(name, name)] for name in expected if (name, name) in by_key]
+    applicable = [res["passed"] for res in primary_results if type(res.get("passed")) is bool]
+    if not applicable:
+        raise UnscorableError("evaluator_verdict_missing_or_errored")
+    return "passed" if all(applicable) else "not_passed"
 
 
 def process_task(state, task, config):
     authorized(config)
-    policy = read_policy(config["policy_file"])
     now = time.time()
     if task["status"] == "waiting_trace":
         with database(state) as connection:
@@ -380,7 +828,7 @@ def process_task(state, task, config):
         try:
             trace_id, _ = trace_context(event["payload"].get("traceparent"))
             entries = entries_for(state, trace_id)
-            selected = resolve(event, entries)
+            selected = resolve(event, entries, main_agent_name(config), child_agent_name(config))
         except ValueError as error:
             update(state, task["id"], "unscorable", str(error))
             return
@@ -388,6 +836,7 @@ def process_task(state, task, config):
             update(state, task["id"], "ignored", "non_target_agent")
             return
         if selected:
+            policy = route_policy(config, selected["route"])
             report = completeness(entries, policy, selected["span_id"])
             if report["complete"]:
                 key = digest([config["endpoint"], config["version"], *selected.values()])
@@ -412,36 +861,58 @@ def process_task(state, task, config):
     directory = state / "tasks" / task["id"]
     if json.loads((directory / "config.json").read_text(encoding="utf-8")) != config:
         raise AutomationError("Task authorization snapshot differs; no automatic upload or submission")
+    policy = route_policy(config, task["route"])
+    policies = all_policies(config)
+    policies_by_agent = target_policies_by_agent(config)
     record_path = directory / "run.json"
+    mode = evaluation_mode(config)
     if task["status"] == "ready":
         if task["route"] == "main":
             # Validate the frozen snapshot before any upload, including its whole tree.
-            _, entries = load_trace(directory / "trace.jsonl", task["trace_id"], policy, require_agent_id=False)
+            _, entries = load_trace(directory / "trace.jsonl", task["trace_id"], policies, require_agent_id=False)
             for span, _, _ in entries:
                 metadata = attribute_values(span["attributes"])
-                if (metadata.get("gen_ai.operation.name") == "invoke_agent"
-                        and metadata.get("gen_ai.agent.name") == AGENT):
-                    report = completeness(entries, policy, span["spanId"])
-                    if not report["complete"]:
-                        raise UnscorableError("Nested invocation content is incomplete; main trace not uploaded")
+                if metadata.get("gen_ai.operation.name") == "invoke_agent":
+                    span_agent = metadata.get("gen_ai.agent.name")
+                    if span_agent in policies_by_agent:
+                        report = completeness(entries, policies_by_agent[span_agent], span["spanId"])
+                        if not report["complete"]:
+                            raise UnscorableError("Nested invocation content is incomplete; main trace not uploaded")
+            if mode == "jsonl_dual_track":
+                sample = invocation_sample(entries, task["span_id"], policy)
+                save(directory / "sample.json", {
+                    **sample, "trace_id": task["trace_id"], "span_id": task["span_id"],
+                })
             credential, project = get_cloud_client()
             with credential, project, project.get_openai_client() as client:
-                check_group(client, config["main_eval_id"], "main", config["model"])
+                require_connection(project, config["application_insights_resource_id"])
+                check_group(client, config["main_eval_id"], "main", config["model"], mode=mode)
             update(state, task["id"], "uploading")
             upload(SimpleNamespace(
                 allow_upload=True, allow_upload_content=True, trace_only=True,
                 input=directory / "trace.jsonl", trace_id=task["trace_id"],
-                agent_name=AGENT, require_complete=True, invocation_scope=True,
+                agent_name=main_agent_name(config), policies=policies,
+                require_complete=True, invocation_scope=True,
                 application_insights_resource_id=config["application_insights_resource_id"],
                 output=directory / "upload.json", write_record=save,
+                collector=config.get("collector") if config.get("upload_transport") == "collector" else None,
             ), policy)
-            update(state, task["id"], "waiting_ingestion", next_at=now + 5)
+            if mode == "jsonl_dual_track":
+                update(state, task["id"], "uploaded", next_at=now)
+            else:
+                update(state, task["id"], "waiting_ingestion", next_at=now + 5)
             return
         entries = entries_for_snapshot(directory)
         sample = invocation_sample(entries, task["span_id"], policy)
         save(directory / "sample.json", {**sample, "trace_id": task["trace_id"], "span_id": task["span_id"]})
         if not config.get("child_eval_id"):
             raise AutomationError("Child evaluation group missing; run configure-child or provide --child-eval-id")
+    elif task["status"] == "uploaded":
+        entries = entries_for_snapshot(directory)
+        sample = invocation_sample(entries, task["span_id"], policy)
+        save(directory / "sample.json", {
+            **sample, "trace_id": task["trace_id"], "span_id": task["span_id"],
+        })
     elif task["status"] == "waiting_ingestion":
         entries = entries_for_snapshot(directory)
         credential, project = get_cloud_client()
@@ -471,27 +942,48 @@ def process_task(state, task, config):
             attribute_values(span["attributes"]).get("gen_ai.operation.name") == "invoke_agent"
             for span, _, _ in entries_for_snapshot(directory)
         )
-        verdict = result_verdict(report, task, count)
+        verdict = result_verdict(report, task, count, mode=mode)
         update(state, task["id"], "completed", verdict=verdict)
         return
     else:
         raise AutomationError("Unexpected evaluation stage")
+    with database(state) as connection:
+        in_flight = connection.execute(
+            "SELECT id FROM tasks WHERE id!=? AND status IN ('submitting','submitted') LIMIT 1",
+            (task["id"],),
+        ).fetchone()
+        recent_done = connection.execute(
+            "SELECT MAX(updated) AS last_done FROM tasks "
+            "WHERE id!=? AND status IN ('completed','failed','unscorable') AND updated>?",
+            (task["id"], now - 35),
+        ).fetchone()
+    if in_flight is not None:
+        with database(state) as connection:
+            connection.execute("UPDATE tasks SET next_at=? WHERE id=?", (now + 15, task["id"]))
+        return
+    if recent_done and recent_done["last_done"]:
+        cooldown_until = float(recent_done["last_done"]) + 35
+        if cooldown_until > now:
+            with database(state) as connection:
+                connection.execute("UPDATE tasks SET next_at=? WHERE id=?", (cooldown_until, task["id"]))
+            return
     eval_id = config["main_eval_id"] if task["route"] == "main" else config["child_eval_id"]
-    if task["route"] == "main":
+    if task["route"] == "main" and mode != "jsonl_dual_track":
         source = {"type": "azure_ai_traces", "trace_ids": [task["trace_id"]], "lookback_hours": 24}
     else:
         sample = json.loads((directory / "sample.json").read_text(encoding="utf-8"))
         source = {"type": "jsonl", "source": {"type": "file_content", "content": [{"item": sample}]}}
     credential, project = get_cloud_client()
     with credential, project, project.get_openai_client() as client:
-        check_group(client, eval_id, task["route"], config["model"])
-        record = {"endpoint": config["endpoint"], "eval_id": eval_id,
+        check_group(client, eval_id, task["route"], config["model"], mode=mode)
+        run_name = "copilot-auto-" + task["id"] + (f"-r{task['attempts']}" if task["attempts"] else "")
+        record = {"endpoint": config["endpoint"], "eval_id": eval_id, "run_name": run_name,
                   "trace_id": task["trace_id"], "span_id": task["span_id"],
                   "route": task["route"], "config_version": config["version"]}
         save(record_path, record)
         update(state, task["id"], "submitting")
         run = client.evals.runs.create(
-            eval_id=eval_id, name="copilot-auto-" + task["id"], data_source=source,
+            eval_id=eval_id, name=run_name, data_source=source,
         )
         save(record_path, {**record, "run_id": run.id, "status": run.status})
     update(state, task["id"], "submitted", next_at=now + 5)
@@ -521,6 +1013,23 @@ def tick(state, config, cloud_errors=(), transient_errors=()):
         return False
     try:
         process_task(state, dict(task), config)
+    except RateLimitedEvalError as error:
+        directory = state / "tasks" / task["id"]
+        if task["attempts"] < 3:
+            attempts = task["attempts"] + 1
+            _archive_run_files(directory, f"ratelimited-{attempts}")
+            has_upload = (directory / "upload.json").exists()
+            resume_stage = (
+                ("uploaded" if evaluation_mode(config) == "jsonl_dual_track" else "waiting_ingestion")
+                if has_upload else "ready"
+            )
+            update(
+                state, task["id"], resume_stage, "evaluator_rate_limited_retrying",
+                attempts=attempts, next_at=time.time() + 65,
+            )
+            print(f"task={task['id']} eval_rate_limited_retry={attempts}", file=sys.stderr)
+        else:
+            handle_failure(state, task["id"], type(error).__name__, str(error))
     except UnscorableError as error:
         update(state, task["id"], "unscorable", str(error))
     except ((ValueError, OSError, RuntimeError, KeyError, TypeError) + cloud_errors) as error:
@@ -566,7 +1075,11 @@ def worker(args):
     from azure.core.exceptions import AzureError, ServiceRequestError, ServiceResponseError
     from openai import APIError, APIConnectionError
 
-    policy = read_policy(config["policy_file"])
+    if config.get("upload_transport") == "collector":
+        from scripts.collector import check
+
+        check(config["collector"])
+    policies = all_policies(config)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.cert, args.key)
@@ -577,7 +1090,7 @@ def worker(args):
                 "WHERE status IN ('uploading','submitting')",
             )
         handler = make_handler(
-            args.state / "capture.jsonl", policy,
+            args.state / "capture.jsonl", policies,
             on_trace=lambda payload: ingest(args.state, payload),
             on_error=lambda code: diagnostic(args.state, "capture_rejected:" + code),
         )
@@ -599,29 +1112,45 @@ def worker(args):
                 thread.join()
 
 
-def retry(state, task_id):
+def retry(state, task_id, allow_unscorable=False):
+    allowed_statuses = ("failed", "unscorable") if allow_unscorable else ("failed",)
     with database(state) as connection:
         task = connection.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if not task or task["status"] != "failed" or task["attempts"] >= 3:
-            raise AutomationError("Only failed tasks with fewer than three attempts can be retried")
+        if not task or task["status"] not in allowed_statuses or task["attempts"] >= 3:
+            raise AutomationError("Only eligible failed tasks with fewer than three attempts can be retried")
     directory = state / "tasks" / task_id
+    archived_run = False
+    if (directory / "run.json").exists() and allow_unscorable and (directory / "results.json").exists():
+        completed_res = json.loads((directory / "results.json").read_text(encoding="utf-8"))
+        if (completed_res.get("run") or {}).get("status") == "completed":
+            _archive_run_files(directory, f"retry-{int(time.time())}")
+            archived_run = True
     if (directory / "run.json").exists():
         record = json.loads((directory / "run.json").read_text(encoding="utf-8"))
         if not record.get("run_id"):
             raise AutomationError("Submission needs reconciliation, not retry")
         stage = "submitted"
     elif (directory / "upload.json").exists():
+        config = configuration(state)
         exported = json.loads((directory / "upload.json").read_text(encoding="utf-8"))
-        if not exported.get("uploaded"):
+        upload_confirmed = exported.get("uploaded") and (
+            config.get("upload_transport") != "collector" or exported.get("collector_accepted")
+        )
+        if not upload_confirmed:
             raise AutomationError("Partial upload needs reconciliation")
-        stage = "waiting_ingestion"
+        stage = "uploaded" if evaluation_mode(config) == "jsonl_dual_track" else "waiting_ingestion"
     else:
         stage = "ready" if task["invocation_key"] else "waiting_trace"
-    update(state, task_id, stage, next_at=0)
+    if allow_unscorable and stage == "waiting_trace":
+        with database(state) as connection:
+            connection.execute("UPDATE tasks SET created=? WHERE id=?", (time.time(), task_id))
+    extra = {"attempts": task["attempts"] + 1} if archived_run else {}
+    update(state, task_id, stage, next_at=0, **extra)
 
 
 def reconcile(state, task_id):
     config = authorized(configuration(state))
+    mode = evaluation_mode(config)
     with database(state) as connection:
         task = connection.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     if not task or task["status"] != "needs_reconciliation":
@@ -637,6 +1166,11 @@ def reconcile(state, task_id):
                 or exported["application_insights_resource_id"] != config["application_insights_resource_id"]
                 or exported["trace_id"] != task["trace_id"]):
             raise AutomationError("Upload record does not match the authorized task")
+        if mode == "jsonl_dual_track" and exported.get("uploaded") and (
+            config.get("upload_transport") != "collector" or exported.get("collector_accepted")
+        ):
+            update(state, task_id, "uploaded", next_at=0)
+            return
         entries = entries_for_snapshot(directory)
         credential, project = get_cloud_client()
         with credential, project:
@@ -649,16 +1183,17 @@ def reconcile(state, task_id):
             raise AutomationError("Upload not fully confirmed in storage; no spans re-uploaded")
         save(upload_path, {**exported, "uploaded": True, "ingestion_verified": True,
                            "stored_span_count": count})
-        update(state, task_id, "waiting_ingestion", next_at=0)
+        update(state, task_id, "uploaded" if mode == "jsonl_dual_track" else "waiting_ingestion", next_at=0)
         return
     record = json.loads(record_path.read_text(encoding="utf-8"))
     if record.get("run_id"):
         update(state, task_id, "submitted", next_at=0)
         return
+    expected_name = record.get("run_name", "copilot-auto-" + task_id)
     credential, project = get_cloud_client()
     with credential, project, project.get_openai_client() as client:
         matches = [run for run in client.evals.runs.list(eval_id=record["eval_id"])
-                   if run.name == "copilot-auto-" + task_id]
+                   if run.name == expected_name]
     if len(matches) != 1:
         raise AutomationError("Remote submission outcome is not unique; no request resubmitted")
     save(record_path, {**record, "run_id": matches[0].id, "status": matches[0].status})
@@ -698,6 +1233,10 @@ def doctor(args):
     with urlopen(request, context=context, timeout=5) as response:
         if response.status != 200:
             raise AutomationError("Collector is not ready")
+    if config.get("upload_transport") == "collector":
+        from scripts.collector import check
+
+        check(config["collector"])
     print("Configuration, policy, hook file and HTTPS receiver checked. "
           "Verify CLI /env shows enabled hooks; native hook/trace mapping and cloud scoring still require a smoke test.")
 
@@ -723,6 +1262,25 @@ def main(argv=None):
     child = commands.add_parser("configure-child")
     child.add_argument("--allow-write", action="store_true")
     child.add_argument("--adopt-id", help="Validate and adopt a known group after uncertain creation")
+    dual = commands.add_parser("configure-dual-track")
+    dual.add_argument("--allow-write", action="store_true")
+    dual.add_argument("--adopt-id", help="Validate and adopt a known main dataset eval group")
+    suite = commands.add_parser("configure-evaluators")
+    suite.add_argument("--allow-write", action="store_true")
+    suite.add_argument("--adopt-main-id", help="Validate and adopt a known main dataset eval group")
+    suite.add_argument("--adopt-child-id", help="Validate and adopt a known child dataset eval group")
+    multi = commands.add_parser("configure-multi-agent")
+    multi.add_argument("--main-agent", default="spec-planner")
+    multi.add_argument("--main-policy-file", type=Path, default=ROOT / ".github/agents/spec-planner.agent.md")
+    multi.add_argument("--child-agent", default="code-implementer")
+    multi.add_argument("--child-policy-file", type=Path, default=ROOT / ".github/agents/code-implementer.agent.md")
+    multi.add_argument("--allow-write", action="store_true")
+    multi.add_argument("--adopt-main-id", help="Validate and adopt a known main dataset eval group")
+    multi.add_argument("--adopt-child-id", help="Validate and adopt a known child dataset eval group")
+    transport = commands.add_parser("configure-collector")
+    transport.add_argument("--ca", type=Path, required=True)
+    transport.add_argument("--client-cert", type=Path, required=True)
+    transport.add_argument("--client-key", type=Path, required=True)
     hook = commands.add_parser("hook")
     hook.add_argument("event", choices=EVENTS)
     work = commands.add_parser("worker")
@@ -733,20 +1291,35 @@ def main(argv=None):
     check.add_argument("--ca", type=Path, required=True)
     check.add_argument("--port", type=int, default=4318)
     commands.add_parser("status")
-    for name in ("retry", "reconcile"):
-        command = commands.add_parser(name)
-        command.add_argument("task_id")
+    retry_cmd = commands.add_parser("retry")
+    retry_cmd.add_argument("task_id")
+    retry_cmd.add_argument("--allow-unscorable", action="store_true")
+    reconcile_cmd = commands.add_parser("reconcile")
+    reconcile_cmd.add_argument("task_id")
     args = parser.parse_args(argv)
     args.state = args.state.resolve()
     if args.command == "configure":
         configure(args)
-    elif args.command in ("configure-child", "reconcile"):
+    elif args.command == "configure-collector":
+        configure_collector(args)
+    elif args.command in (
+        "configure-child", "configure-dual-track", "configure-evaluators",
+        "configure-multi-agent", "reconcile",
+    ):
         from azure.core.exceptions import AzureError
         from openai import APIError
 
         try:
             if args.command == "configure-child":
                 configure_child(args.state, args.allow_write, args.adopt_id)
+            elif args.command == "configure-dual-track":
+                configure_dual_track(args.state, args.allow_write, args.adopt_id)
+            elif args.command == "configure-evaluators":
+                configure_evaluators(
+                    args.state, args.allow_write, args.adopt_main_id, args.adopt_child_id,
+                )
+            elif args.command == "configure-multi-agent":
+                configure_multi_agent(args)
             else:
                 reconcile(args.state, args.task_id)
         except (AzureError, APIError) as error:
@@ -767,7 +1340,7 @@ def main(argv=None):
     elif args.command == "status":
         status(args.state)
     elif args.command == "retry":
-        retry(args.state, args.task_id)
+        retry(args.state, args.task_id, allow_unscorable=args.allow_unscorable)
     return 0
 
 

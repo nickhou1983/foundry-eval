@@ -1,0 +1,73 @@
+extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  file_storage:
+    directory: ${env:OTEL_COLLECTOR_STORAGE}
+  azure_auth:
+    use_default: true
+    scopes:
+      - https://monitor.azure.com/.default
+
+receivers:
+  otlp/approved:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:14318
+        tls:
+          cert_file: ${env:OTEL_COLLECTOR_SERVER_CERT}
+          key_file: ${env:OTEL_COLLECTOR_SERVER_KEY}
+          client_ca_file: ${env:OTEL_COLLECTOR_CA}
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+    spike_limit_mib: 64
+  resource/transport:
+    attributes:
+      - key: eval.upload.transport
+        value: otelcol-contrib
+        action: upsert
+  transform/custom_agent_identity:
+    error_mode: propagate
+    trace_statements:
+      - context: span
+        conditions:
+          - >-
+            resource.attributes["service.namespace"] == "nickhou1983.foundry-eval"
+            and scope.name == "github.copilot"
+            and span.attributes["gen_ai.operation.name"] == "invoke_agent"
+            and (
+              span.attributes["gen_ai.agent.name"] == "unit-test-generator"
+              or span.attributes["gen_ai.agent.name"] == "spec-planner"
+              or span.attributes["gen_ai.agent.name"] == "code-implementer"
+            )
+            and (span.attributes["gen_ai.agent.id"] == nil or span.attributes["gen_ai.agent.id"] == "")
+        statements:
+          - set(span.attributes["gen_ai.agent.id"], span.attributes["gen_ai.agent.name"])
+          - set(span.attributes["eval.agent.id.source"], "collector-mapping-v1")
+  batch:
+    timeout: 1s
+    send_batch_size: 100
+
+exporters:
+  azure_monitor:
+    connection_string: ${env:APPLICATIONINSIGHTS_CONNECTION_STRING}
+    auth:
+      authenticator: azure_auth
+    sending_queue:
+      enabled: true
+      queue_size: 1000
+      storage: file_storage
+    shutdown_timeout: 15s
+
+service:
+  extensions: [health_check, file_storage, azure_auth]
+  telemetry:
+    logs:
+      level: warn
+  pipelines:
+    traces:
+      receivers: [otlp/approved]
+      processors: [memory_limiter, resource/transport, transform/custom_agent_identity, batch]
+      exporters: [azure_monitor]

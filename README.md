@@ -291,7 +291,9 @@ python3 -m scripts.external_agent serve \
 ```
 
 沿用 A 节的 HTTPS 客户端配置，但将
-`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` 改为 `SPAN_ONLY`。
+`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` 改为 `SPAN_ONLY`，并设置
+`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true`。
+工具定义有独立的 legacy opt-in，仅设置 `SPAN_ONLY` 不会启用该字段。
 不要使用 `EVENT_ONLY`，本接收端不会保存事件。接收端选项不会自动改变客户端配置，
 客户端或组织策略未提供内容时，检查会报告缺失。
 内容文件权限设为 `0600`；`captures/` 被 Git 忽略仍不等于可以存放任意敏感数据。
@@ -309,9 +311,15 @@ python3 -m scripts.external_agent prepare \
 不加 `--require-complete` 可查看不完整报告；加上后任何缺失都会明确失败。
 检查选定的顶层 `invoke_agent` 是否包含匹配的 Custom Agent 策略、用户任务、
 最终助手文本和会话 ID，并逐一核对工具调用 ID、名称、参数和返回内容。
-`execute_tool` 子 span 必须通过 `gen_ai.tool.call.id` 匹配根 span 中的证据；
-已捕获的子 span 参数和返回内容也必须与根记录一致。
-仅有子 span 消息、参数或工具执行数量不能替代根 span 上的调用/返回记录。
+工具决策可来自根消息或本次调用子树内 `chat` 输出中的 `tool_call`，
+通过 `gen_ai.tool.call.id` 与 `execute_tool` 的名称、参数、结果交叉核对。
+工具结果可由实际捕获的执行 span 补齐；聊天输入中的历史调用不作为新决策，
+嵌套 Agent 的工具证据不能借给父调用。工具定义必须来自调用根的真实采集，
+并覆盖实际使用的工具；仅有执行数量或本地工具说明仍不能通过。
+派生证据报告记录来源 span ID，不修改原生 trace、调用 ID 或根消息。
+Copilot 的 `{content: string}` 及 `{content: string, contents: array, structuredContent: object}`
+执行结果封装可提取 Agent 可见文本；已有聊天消息明确保留同一个结构化值时不解封，
+其他结构化结果不猜测转换，不一致的可见结果仍拒绝评分。
 
 过滤规则与边界：
 
@@ -328,8 +336,11 @@ python3 -m scripts.external_agent prepare \
 - 文件存在或 hash 相同不证明策略被运行时加载或遵守。未匹配到根 span 内容时，
   来源为 `reference-only`，不会把本地文件伪装成捕获消息。
   匹配成功只表示 `captured-policy-excerpt`，不证明 Copilot 的完整内部指令或实际执行约束。
-- 每个输入内容属性最多 1 MiB，过滤后每个属性最多 8192 UTF-8 字节，
-  数组最多 256 项。格式错误或超限会失败，绝不静默截断。
+- 每个输入内容属性及本地保留属性最多 1 MiB（策略文件本身上限 8 KiB），
+  数组最多 512 项。格式错误或超限会失败，绝不静默截断。
+  转发至观测管道（Collector / Application Insights）时，网关单向生成每个字符串属性
+  不超过 8192 UTF-8 字节的合法 JSON 观测副本（标记 `eval.observability.compacted=true`），
+  防止 Application Insights `customDimensions` 硬截断破坏 JSON，同时保持本地评估证据完整无损。
   工具参数、结果和用户文本仍可能含凭据、私有代码或个人信息，必须人工审查。
 
 旧的 metadata-only 文件已丢弃正文，不能通过添加策略文件恢复；
@@ -445,6 +456,9 @@ python -m scripts.auto_evaluate configure \
 python -m scripts.auto_evaluate configure-child --allow-write
 ```
 
+已有 worker 时必须先停止它；存在未完成、失败或待对账任务时先处理这些任务，
+以免配置版本变化使已冻结的授权快照失效。子评估配置不会自动重放旧任务。
+
 `configure` 本身只写本地配置，不联网；内容采集、内容上传和收费评估均默认为开启，
 无需再传 `--allow-content --allow-upload-content --allow-evaluate`（旧写法仍兼容）。
 可用 `--no-allow-upload-content` 关闭上传；关闭采集时应同时指定
@@ -483,14 +497,15 @@ env -u COPILOT_OTEL_FILE_EXPORTER_PATH \
   OTEL_EXPORTER_OTLP_PROTOCOL=http/json \
   OTEL_EXPORTER_OTLP_CERTIFICATE="$PWD/captures/otel-ca.pem" \
   OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY \
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true \
   copilot --session-id "$SESSION_ID" --agent unit-test-generator
 ```
 
 在 CLI 中用 `/env` 核对 Hook 已加载。仓库信任、组织策略或禁用 Hook 的设置可能
 阻止触发；`doctor` 检查本地配置、策略、Hook 文件与 HTTPS 可达性，**不能证明**
 运行时已触发 Hook、成功导出内容或云端评分可用。需在获准的无敏感任务上验证。
-有工具调用时还要求实际捕获工具定义；`SPAN_ONLY` 不是所有版本/策略下的充分条件。
-若出现 `tool_definitions_missing`，检查 CLI 的 `telemetry.capture.toolArguments`
+有工具调用时还要求实际捕获工具定义；`SPAN_ONLY` 本身不足以开启工具定义。
+若出现 `tool_definitions_missing`，检查上述 legacy opt-in、CLI 的逐类采集设置
 及组织策略，并在明确批准后配置。不要从本地工具说明补造缺失定义；
 已有的逐类内容设置可能覆盖环境变量。
 评估子 Agent 时，可不传 `--agent`，在同一个获准会话中要求主 Agent 调用
@@ -521,6 +536,10 @@ worker 使用单实例文件锁，SQLite 支持 Hook 并发入队。安全的结
 无法确认时保持待处理，不把“未查到”当作可以重试写入的证明。
 首次创建子评估组的响应丢失时，先人工核对远端，再用
 `configure-child --allow-write --adopt-id <confirmed-eval-id>` 验证并采用该记录，不重复创建。
+创建后会读取并核对远端 schema、指标和模型；若核对阶段失败，
+已返回的组 ID 保存在 `child_candidate_id`，确认后同样用 `--adopt-id` 恢复。
+校验兼容服务返回的 `schema.item`（SDK 中也可能显示为 `schema_`），
+不会把 SDK 默认的空 `item_schema` 当成已验证的配置。
 
 限制必须明确：
 
@@ -538,6 +557,212 @@ worker 使用单实例文件锁，SQLite 支持 Hook 并发入队。安全的结
 自动化新增路径已通过离线队列、子进程 Hook、本地 HTTPS 和 mock 云端测试；
 **真实 CLI 的结束 Hook 上下文映射与子调用云端消息契约仍需获准的集成验收**。
 第 5 节的历史单次 trace Pass 不属于该自动化的验收结果。
+
+## 7. 本机独立标准 Collector
+
+可将上传职责交给独立的 **OpenTelemetry Collector Contrib 0.166.0**，
+保留现有 Python 内容过滤、调用完整性校验与评估调度。这是渐进接入，
+不是将 Python 模块作为 Go Collector Processor 加载：
+
+```text
+Copilot --OTLP/HTTPS--> Python 内容网关/worker :4318
+  -> 策略过滤、结束事件关联、完整性校验
+  -> 已批准的主调用 trace --OTLP/HTTPS + mTLS--> 标准 Collector :14318
+     -> memory_limiter / resource / batch
+     -> Azure Monitor Exporter + Entra -> Application Insights
+  -> worker 确认云端摄入 -> Foundry 评分
+```
+
+子调用仍走隔离证据数据集评估。CLI 的 OTLP 端点仍是 **4318**，不能改为
+14318 绕过内容校验。Collector 只绑定回环地址并要求专用客户端证书；
+健康端点为 `http://127.0.0.1:13133`。这不是多租户采集服务。
+
+### 安装与首次切换
+
+以下安装命令适用于 macOS ARM64；其他平台需选择同版本对应的官方资产，
+并核对官方 SHA-256。二进制和运行状态均在被 Git 忽略的 `results/`：
+
+```bash
+umask 077
+mkdir -p results/otel-collector/bin results/otel-collector/download
+curl -fL -o results/otel-collector/download/otelcol-contrib_0.166.0_darwin_arm64.tar.gz \
+  https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.166.0/otelcol-contrib_0.166.0_darwin_arm64.tar.gz
+echo 'b7d9e47c0a09572eebc314ddebcea8773608bd3910d06164c57eb46bbc09adad  results/otel-collector/download/otelcol-contrib_0.166.0_darwin_arm64.tar.gz' \
+  | shasum -a 256 -c -
+tar -xzf results/otel-collector/download/otelcol-contrib_0.166.0_darwin_arm64.tar.gz \
+  -C results/otel-collector/bin otelcol-contrib
+```
+
+先按第 5 节准备本地 CA 和服务端证书，再签发专用 `clientAuth` 证书。
+只在文件不存在时执行，不覆盖已有密钥：
+
+```bash
+openssl req -new -newkey rsa:2048 -nodes \
+  -keyout captures/collector-client-key.pem -out captures/collector-client.csr \
+  -subj '/CN=Foundry evaluation worker'
+openssl x509 -req -in captures/collector-client.csr \
+  -CA captures/otel-ca.pem -CAkey captures/otel-ca-key.pem -CAcreateserial \
+  -out captures/collector-client-cert.pem -days 7 -extfile /dev/stdin <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=clientAuth
+EOF
+```
+
+停止旧 worker 后，使用与第 6 节相同的状态目录切换。命令要求不存在未完成、
+失败待恢复或待对账的任务；保存原配置备份，不重放历史 trace、不覆盖已授权会话：
+
+```bash
+source .venv/bin/activate
+set -a; source .env; set +a
+python -m scripts.auto_evaluate configure-collector \
+  --ca captures/otel-ca.pem \
+  --client-cert captures/collector-client-cert.pem \
+  --client-key captures/collector-client-key.pem
+```
+
+### 独立运行
+
+终端一运行标准 Collector：
+
+```bash
+python -m scripts.collector --validate
+python -m scripts.collector
+```
+
+启动器校验二进制版本和配置，检查目标 Application Insights 与项目的连接，
+运行时读取该组件的 connection string，只传入进程环境，不写配置或日志。
+Collector 使用 `azure_auth` 默认凭据链及 Azure Monitor scope，适用于本机开发；
+需要本机 Azure 登录和摄入权限。云端部署应改用 Managed Identity，不应直接照搬此开发身份配置。
+`DisableLocalAuth` 保持开启。不要抓取、分享包含凭据的完整进程环境。
+
+终端二运行原 worker；每个终端均需先激活虚拟环境并加载 `.env`：
+
+```bash
+python -m scripts.auto_evaluate worker \
+  --cert captures/otel-cert.pem --key captures/otel-key.pem
+python -m scripts.auto_evaluate doctor --ca captures/otel-ca.pem
+```
+
+`worker` 是前台进程，`doctor` 请在另一个终端执行。它使用空 OTLP 请求检查
+两段本地 HTTPS 链路，不上传真实 span，也不证明 Azure 已摄入。Copilot 启动方式
+沿用第 6 节，仍需显式启用运行时 OTel。
+
+Collector 配置位于 `deployment/otel/collector.yaml`，开启持久化发送队列，
+但 Azure Monitor Exporter 仍有异步发送路径，队列接收不能视为云端入库证明。
+`upload.json` 的 `transport=collector`、`collector_accepted=true` 仅表示 Collector
+已接收；worker 仍按原生 trace/span ID 验证云端摄入后才提交评分。
+部分接收或响应丢失进入待对账，不由 worker 自动重传；不得同时运行 SDK 上传和
+Collector 上传同一 trace。Exporter 及认证扩展属于 beta，升级需重新验收。
+内容门槛未放宽：原先不可评分的调用不会因部署 Collector 自动变得可评分。
+
+### 观测与评估双轨分离（方案 A：`jsonl_dual_track`，推荐）
+
+当 Copilot CLI 执行真实多步工具调用时，原生门户 Trace 评估存在三重平台限制：
+① 顶层 `invoke_agent` 仅记录首尾消息，服务端去重抑制 `chat` 子 span 后导致
+`execute_tool` 无法配对且 `gen_ai.tool.definitions` 只出现在 `chat` 子 span 上；
+② 门户预览转换器暂未兼容 `parts[{type, content}]` 结构；
+③ Application Insights `customDimensions` 的 8 KiB 单字段硬上限会截断长代码补丁与工具定义。
+
+执行一次性切换命令即可升级至 `jsonl_dual_track` 双轨分离模式（会备份原配置、归结已超时的旧等待任务，并在 Foundry 创建包含 9 项内置单轮智能体评估器的零费用元数据评估组 `unit-test-generator-main-agentic-suite`）：
+
+```bash
+source .venv/bin/activate
+set -a; source .env; set +a
+python -m scripts.auto_evaluate configure-dual-track --allow-write
+# 若已有旧版单评估器双轨配置，可执行以下命令平滑升级主/子评估组至 9 项评估套件：
+python -m scripts.auto_evaluate configure-evaluators --allow-write
+```
+
+双轨评估套件默认启用 9 个零改造内置评估器：`task_adherence`、`task_completion`、`intent_resolution`、`tool_use_quality`、`tool_call_accuracy`、`tool_selection`、`tool_input_accuracy`、`tool_call_success` 与 `tool_output_utilization`；全部适用指标均通过时 `verdict=passed`。
+
+双轨模式下 CLI 统一上报本地网关 `:4318`（含 `service.namespace=nickhou1983.foundry-eval`）：
+- **观测轨**：worker 将超 8 KiB 属性压缩为合法 JSON 观测副本后通过 mTLS 转发至标准 Collector `:14318`，保留完整调用瀑布图与 `gen_ai.agent.id=unit-test-generator` 身份映射；
+- **评估轨**：worker 在本地跨 `invoke_agent + chat + execute_tool` 无损缝合完整对话、工具参数/结果与 `chat` 工具定义，对主调用与子调用统一使用预计算 `jsonl` 提交各自自定义 Schema 评估组（无需等待慢速日志索引，也不受 8 KiB 截断影响）。
+
+切换后可直接运行 `./results/otel-collector/start-copilot-dual-track.sh` 启动获准会话的交互式 CLI。
+
+#### 双 Agent 研发调度评估场景（`spec-planner` × `code-implementer`）
+
+仓库内置一套权限正交隔离的双 Agent 研发调度场景，用于在同一条端到端 OTel Trace 中同时评估**主 Agent 的契约拆解、委派调度与产物复核质量**，以及**子 Agent 的受控代码实现与离线自测质量**：
+
+- **主调度 Agent（`.github/agents/spec-planner.agent.md`）**：仅开放 `["read", "search", "agent"]` 工具。只读勘察上下文并制定接口/边界/异常契约，通过 `agent` 工具调用 `code-implementer`，收到返回后亲自只读复核实际代码与测试断言，输出 `PASS` / `BLOCK` 验收报告。
+- **子执行 Agent（`.github/agents/code-implementer.agent.md`）**：开放 `["read", "search", "edit", "execute"]` 工具。严格使用专用编辑工具修改指定源码与 `tests/test_*.py`，通过 `execute` 运行离线 `unittest` 并如实回传结果。
+
+停止运行中的 worker 后执行以下命令，即可在 Foundry 注册 `spec-planner` 与 `code-implementer` 两个 External Agent 观测身份、创建各自独立的 9 项评估套件（`spec-planner-main-agentic-suite` 与 `code-implementer-child-agentic-suite`），并切换当前自动评估目标：
+
+```bash
+source .venv/bin/activate
+set -a; source .env; set +a
+python -m scripts.auto_evaluate configure-multi-agent --allow-write
+```
+
+切换后：
+1. 本地网关 `:4318` 在同一条父子嵌套 Trace 中按各自已批准的 `.agent.md` 策略分别保留 `spec-planner` 与 `code-implementer` 的系统指令片段，绝不混用或放行未审查提示词；
+2. Collector 的 `transform/custom_agent_identity` 对 `unit-test-generator`、`spec-planner`、`code-implementer` 的 `invoke_agent` span 自动写入同名稳定 `gen_ai.agent.id`；
+3. 子 Agent 完成时由 `subagentStop` 触发 `code-implementer` 独立子树样本的 9 项评估，主 Agent 结束时由 `agentStop` 上传整棵父子观测 Trace 并触发 `spec-planner` 调度验收样本的 9 项评估。
+4. `./results/otel-collector/start-copilot-dual-track.sh` 会自动读取 `config.json` 中的 `main_agent_name`（即 `spec-planner`）启动交互会话。
+
+### 临时直连 Collector：只上传 trace，暂停自动评估
+
+排查内容网关时，可以正常停止 Python worker，保留独立 Collector。
+必须退出旧 CLI，并在仓库根目录用新的环境重新启动；不要修改 `.env`、
+清空任务队列或重新运行 `configure`。直连端口是 `14318`，不是网关的 `4318`。
+
+```bash
+source .venv/bin/activate
+env -u COPILOT_OTEL_FILE_EXPORTER_PATH \
+  -u OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
+  -u OTEL_EXPORTER_OTLP_TRACES_PROTOCOL \
+  -u OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE \
+  -u OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE \
+  -u OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY \
+  COPILOT_OTEL_ENABLED=true \
+  COPILOT_OTEL_EXPORTER_TYPE=otlp-http \
+  COPILOT_OTEL_SOURCE_NAME=github.copilot \
+  OTEL_RESOURCE_ATTRIBUTES=service.namespace=nickhou1983.foundry-eval \
+  OTEL_EXPORTER_OTLP_ENDPOINT=https://127.0.0.1:14318 \
+  OTEL_EXPORTER_OTLP_PROTOCOL=http/json \
+  OTEL_EXPORTER_OTLP_CERTIFICATE="$PWD/captures/otel-ca.pem" \
+  OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE="$PWD/captures/collector-client-cert.pem" \
+  OTEL_EXPORTER_OTLP_CLIENT_KEY="$PWD/captures/collector-client-key.pem" \
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY \
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true \
+  copilot --session-id "$SESSION_ID" --agent unit-test-generator
+```
+
+使用原已授权的 `SESSION_ID`。标准 Collector 仍要求 mTLS；不能只改 endpoint，
+也不要禁用证书校验。此模式的原始消息、工具定义及工具结果不经过 Python 过滤，
+只应用于已获准上传的无敏感任务。Collector 当前仅配置 traces pipeline。
+Hook 仍可能向本地队列写事件，但没有 Python span 入库和自动评分；
+`auto_evaluate status` 不能作为直连成功标准，需在 Application Insights 中核对
+本次调用的原生 trace ID。不要导入或重放这批 trace 来补跑评分。
+
+#### 稳定 Agent 身份
+
+Collector 的 `transform/custom_agent_identity` 仅为以下调用补齐缺失或空的
+`gen_ai.agent.id`：resource 的 `service.namespace=nickhou1983.foundry-eval`、
+scope 为 `github.copilot`，且 span 的 `gen_ai.operation.name=invoke_agent`、
+`gen_ai.agent.name=unit-test-generator`。匹配时写入稳定 ID
+`unit-test-generator`，与 Foundry external Agent 的 `otel_agent_id` 一致，
+并写入 `eval.agent.id.source=collector-mapping-v1` 标明映射来源。
+
+这是受控的遥测身份映射，不是 CLI 原生 ID 或密码学身份证明；不覆盖已有非空 ID，
+不更改 trace/span ID、父子关系或消息内容，也不把其它 Agent、chat 或工具 span
+标记为此 Agent。同名目标 Agent 作为子调用运行时，只对它自身的调用 span 应用映射。
+如需跨仓库使用不同身份，应先独立确认 namespace 与 Foundry 注册，不应全局补 ID。
+
+在此机器上，`results/otel-collector/start-copilot-direct.sh` 会设置对应 namespace
+与 scope，保留其它 resource 标签，发现冲突的 namespace 时明确拒绝启动。
+手动执行上面的环境命令时，如已有其它 `OTEL_RESOURCE_ATTRIBUTES` 标签，
+将它们保留在同一个逗号分隔值中。不要把 Agent ID 设置成每次变化的 session/trace ID。
+
+修改 YAML 后需正常重启 Collector，修改 namespace 后需退出并重启 CLI；
+历史 trace 不会被回写。新调用入库后，核对调用 span 的稳定 ID 与来源字段，
+再运行门户评估。ID 关联成功不等于其它内容契约或评分结果已经通过。
+
+恢复时退出直连 CLI，按上述方式重新启动 worker，并用第 6 节的 `4318`
+环境重新启动 CLI。不要同时向两条路径发送同一批 trace。
 
 ## 参考与边界
 
