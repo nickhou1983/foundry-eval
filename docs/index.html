@@ -133,6 +133,39 @@
     .panel ul { margin: 13px 0 0; padding-left: 20px; font-size: 14px; color: var(--muted); }
     .panel li + li { margin-top: 7px; }
     .flow-code { margin: 21px 0 0; background: #edf2f8; border: 1px solid var(--line); border-radius: 10px; padding: 20px 23px; overflow: auto; font: 13px/1.88 var(--mono); white-space: pre; color: #2b4462; }
+    .trace-schematic { margin-top: 26px; background: var(--white); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+    .schematic-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 18px; padding: 15px 22px; background: #edf2f8; border-bottom: 1px solid var(--line); font-size: 13px; }
+    .schematic-head strong { font-family: var(--mono); font-size: 12.5px; color: #243b56; overflow-wrap: anywhere; }
+    .schematic-cols { display: grid; grid-template-columns: minmax(250px, 1.15fr) 1fr 1fr; gap: 18px; padding: 11px 22px; background: #f5f8fc; border-bottom: 1px solid var(--line); font-size: 11.5px; font-weight: 650; color: #445973; letter-spacing: .02em; }
+    .span-row { display: grid; grid-template-columns: minmax(250px, 1.15fr) 1fr 1fr; gap: 18px; padding: 16px 22px; border-top: 1px solid var(--line); align-items: start; font-size: 13.5px; }
+    .span-row:first-of-type { border-top: 0; }
+    .span-row.bridge-row { background: #fdfaf3; }
+    .span-row.child-root-row { background: #f4fbf9; }
+    .span-node { position: relative; min-width: 0; }
+    .span-depth-1 { padding-left: 18px; border-left: 2px solid #c5d3e3; }
+    .span-depth-2 { padding-left: 34px; border-left: 2px solid #e2b979; }
+    .span-depth-3 { padding-left: 50px; border-left: 2px solid #9ecfc6; }
+    .span-kind { display: inline-flex; align-items: center; gap: 6px; font: 600 11px var(--mono); padding: 2px 8px; border-radius: 5px; background: #eaf0f7; color: #294666; margin-bottom: 6px; }
+    .span-kind.kind-root { background: var(--teal-tint); color: var(--teal); }
+    .span-kind.kind-bridge { background: var(--amber-tint); color: var(--amber); }
+    .span-node strong { display: block; font-size: 14px; line-height: 1.45; }
+    .span-node small { display: block; font: 11.5px var(--mono); color: var(--muted); margin-top: 3px; }
+    .span-cell-label { display: none; font: 600 11px var(--mono); color: var(--muted); margin-bottom: 4px; }
+    .span-have { color: var(--ink); line-height: 1.68; }
+    .span-gap { color: #6e3b1e; background: #fcf6ee; border: 1px solid #eedbc2; border-radius: 8px; padding: 9px 12px; font-size: 13px; line-height: 1.62; }
+    .track-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 26px; }
+    .track-card { background: var(--white); border: 1px solid var(--line); border-top: 3px solid var(--blue); border-radius: 12px; padding: 24px 26px; min-width: 0; }
+    .track-card.track-eval { border-top-color: var(--teal); }
+    .track-card-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 14px; }
+    .track-card-head h3 { font-size: 19px; }
+    .callout code, .pipe-list code, .span-have code, .span-gap code { overflow-wrap: anywhere; }
+    .pipe-list { margin: 14px 0 0; padding: 0; list-style: none; counter-reset: pipe; }
+    .pipe-list li { counter-increment: pipe; position: relative; padding-left: 30px; font-size: 13.8px; color: var(--muted); line-height: 1.72; }
+    .pipe-list li + li { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--line); }
+    .pipe-list li::before { content: counter(pipe); position: absolute; left: 0; top: 2px; width: 20px; height: 20px; border-radius: 999px; background: var(--blue-tint); color: var(--blue); font: 600 11px/20px var(--mono); text-align: center; }
+    .pipe-list li + li::before { top: 14px; }
+    .track-eval .pipe-list li::before { background: var(--teal-tint); color: var(--teal); }
+    .pipe-list li strong { color: var(--ink); }
     .metric { padding-left: 18px; border-left: 2px solid var(--line); }
     .metric h3 { font-size: 18px; }
     .metric p { font-size: 14px; color: var(--muted); margin-top: 10px; }
@@ -181,7 +214,10 @@
       .hero { gap: 34px; padding-top: 55px; }
       .topnav { gap: 16px; }
       .topnav a:nth-child(3) { display: none; }
-      .route-cards { grid-template-columns: 1fr; }
+      .route-cards, .track-compare { grid-template-columns: 1fr; }
+      .schematic-cols { display: none; }
+      .span-row { grid-template-columns: 1fr; gap: 10px; padding: 15px 18px; }
+      .span-cell-label { display: block; }
       .route-card { padding: 23px 26px; }
       .route-card p { max-width: 900px; }
       .route-card .file-ref { margin-top: 13px; padding-top: 12px; }
@@ -206,6 +242,10 @@
       .section { padding-top: 48px; }
       .section-head { align-items: start; flex-direction: column; gap: 12px; }
       .principles, .split, .checks, .references { grid-template-columns: 1fr; }
+      .span-depth-1 { padding-left: 12px; }
+      .span-depth-2 { padding-left: 20px; }
+      .span-depth-3 { padding-left: 28px; }
+      .track-card { padding: 20px 19px; }
       .principles { gap: 20px; }
       .steps { grid-template-columns: 1fr 1fr; gap: 14px 20px; }
       .step h3 { font-size: 18px; }
@@ -243,7 +283,7 @@
       .hero-copy { font-size: 10pt; }
       .section { padding-top: 28px; }
       .section-head { break-after: avoid; }
-      .signal, .route-card, .panel, .step, .priority, tr, .callout { break-inside: avoid; }
+      .signal, .route-card, .panel, .step, .priority, tr, .callout, .span-row, .track-card { break-inside: avoid; }
       .signal { box-shadow: none; padding: 15px; }
       .signal-row { padding-block: 11px; }
       .figure { break-inside: avoid; }
@@ -267,7 +307,7 @@
         Copilot × Foundry
       </a>
       <nav class="topnav" aria-label="主要导航">
-        <a href="#architecture">双轨架构</a><a href="#automation">自动闭环</a><a href="#evidence">9 项评估器</a><a href="#multi-agent-case">双 Agent 实测</a><a href="#snapshot">演进状态</a>
+        <a href="#architecture">双轨架构</a><a href="#trace-anatomy">Trace 拼接</a><a href="#evidence">9 项评估器</a><a href="#multi-agent-case">双 Agent 实测</a><a href="#snapshot">演进状态</a>
         <button class="button" id="print-button" type="button" hidden>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M7 8V3h10v5M7 17H4V9h16v8h-3M7 14h10v7H7z"/></svg>
           打印文档
@@ -286,7 +326,7 @@
       </div>
       <aside class="signal" aria-label="当前双轨链路的验证快照">
         <div class="signal-head"><span>INVOCATION → VERDICT</span><span class="inline-tag tag-proposed">双轨已闭环 · 2026-12-10</span></div>
-        <div class="signal-row verified"><span class="signal-dot" aria-hidden="true">01</span><div><strong>单/双 Agent 真实调用</strong><small>spec-planner × code-implementer · 22 Spans</small></div><span class="status">已捕获</span></div>
+        <div class="signal-row verified"><span class="signal-dot" aria-hidden="true">01</span><div><strong>单/双 Agent 真实调用</strong><small>spec-planner × code-implementer · 22–29 Spans</small></div><span class="status">已捕获</span></div>
         <div class="signal-row verified"><span class="signal-dot" aria-hidden="true">02</span><div><strong>观测轨上传与多身份映射</strong><small>8 KiB 安全副本 → Collector → App Insights</small></div><span class="status">已入库</span></div>
         <div class="signal-row verified"><span class="signal-dot" aria-hidden="true">03</span><div><strong>评估轨跨 Span 无损缝合</strong><small>1 MiB 保真 · task 委派提取 · apply_patch 兼容</small></div><span class="status">已验证</span></div>
         <div class="signal-row verified"><span class="signal-dot" aria-hidden="true">04</span><div><strong>主/子独立 9 项评估套件</strong><small>gpt-5-mini-eval (400K TPM) · errored = 0</small></div><span class="status">已归因</span></div>
@@ -300,7 +340,7 @@
       <div><small>交付形式</small><strong>单文件离线 HTML · 内嵌 3200×2220 高清架构图</strong></div>
     </div>
     <nav class="toc" aria-label="文档目录">
-      <span>本文内容</span><a href="#boundary">方案边界</a><a href="#architecture">双轨架构</a><a href="#routes">三种入口</a><a href="#automation">自动闭环</a><a href="#evidence">证据与 9 评估器</a><a href="#multi-agent-case">双 Agent 实测</a><a href="#snapshot">演进复盘</a><a href="#target">后续治理</a><a href="#acceptance">验收与安全</a><a href="#implementation">源码映射</a>
+      <span>本文内容</span><a href="#boundary">方案边界</a><a href="#architecture">双轨架构</a><a href="#routes">三种入口</a><a href="#automation">自动闭环</a><a href="#trace-anatomy">原生 Trace 与拼接</a><a href="#evidence">证据与 9 评估器</a><a href="#multi-agent-case">双 Agent 实测</a><a href="#snapshot">演进复盘</a><a href="#target">后续治理</a><a href="#acceptance">验收与安全</a><a href="#implementation">源码映射</a>
     </nav>
 
     <section class="section" id="boundary" aria-labelledby="boundary-title">
@@ -380,6 +420,104 @@
       <details><summary>任务状态机（SQLite tasks）怎样解读？</summary><div class="details-body"><p><code>waiting_trace</code> 表示等待 OTel Span 到齐与静默窗口稳定；<code>submitted</code> 表示已创建云端评估 run，Worker 仅轮询或对账该 run；遇到 429 限流时自动回退重排并累计退避计数。</p><p><code>completed</code> 代表云端评估运行完成且无报错（<code>errored = 0</code>），具体质量结论需查看 <code>verdict=passed/not_passed</code> 及各评估器得分；<code>unscorable</code> 代表真实证据缺失或超限；<code>needs_reconciliation</code> 代表网络中断导致提交状态不明，需先对账防重。</p></div></details>
     </section>
 
+    <section class="section" id="trace-anatomy" aria-labelledby="trace-anatomy-title">
+      <div class="section-head"><div><span class="eyebrow">OTel span anatomy &amp; dual-track stitching</span><h2 id="trace-anatomy-title">双 Agent 原生 Trace 解剖，与一树两投拼接机制。</h2></div><span class="inline-tag tag-proposed">29 Spans 实采解剖 · 5 步无损缝合</span></div>
+      <p class="section-intro">Copilot CLI 在主 Agent 通过 <code>task</code> 委派子 Agent 时，在同一个进程上下文内导出单棵共享 <code>traceId</code> 的四层 OpenTelemetry 调用树。原生 Span 具备“首尾在根、动作散叶、嵌套子输入留白”的结构特征，因此发往 Foundry 时必须按<strong>观测轨</strong>与<strong>评估轨</strong>执行截然不同的加工策略。</p>
+
+      <div class="trace-schematic" role="region" aria-label="双 Agent 原生 29-Span OpenTelemetry 四层树结构解剖">
+        <div class="schematic-head">
+          <strong>Trace 01ba2dd2cc773007b3953af868b749d9 · 共 29 个 Span（2 invoke_agent + 12 chat + 14 execute_tool + 1 otel）</strong>
+          <span class="badge badge-info">原生单树四层嵌套</span>
+        </div>
+        <div class="schematic-cols" aria-hidden="true"><span>层级与原生 Span 拓扑</span><span>原生携带属性（On-the-wire）</span><span>原生留白与碎片化痛点</span></div>
+
+        <div class="span-row">
+          <div class="span-node">
+            <span class="span-kind kind-root">L0 · invoke_agent · 主根</span>
+            <strong><code>spec-planner</code></strong>
+            <small>span = 2637c4452a09d290 · root</small>
+          </div>
+          <div class="span-have"><span class="span-cell-label">原生携带属性</span>首轮 <code>gen_ai.input.messages</code>（含宿主系统提示与用户原始任务）及末轮汇总 <code>gen_ai.output.messages</code>。</div>
+          <div class="span-gap"><span class="span-cell-label">原生留白与痛点</span><strong>不含中间任何工具调用/结果</strong>，不含 <code>gen_ai.tool.definitions</code>，且 <code>gen_ai.agent.id</code> 为空。</div>
+        </div>
+
+        <div class="span-row">
+          <div class="span-node span-depth-1">
+            <span class="span-kind">L1 · chat ×7 + execute_tool ×8</span>
+            <strong>主 Agent 只读审查子节点（<code>view</code>）</strong>
+            <small>parent = 2637c4452a09d290</small>
+          </div>
+          <div class="span-have"><span class="span-cell-label">原生携带属性</span><code>chat</code> 携带当轮 <code>tool_call</code> 决策与 <code>tool.definitions</code>；平行 <code>execute_tool</code> 携带 <code>call.id</code>、<code>arguments</code> 与文件读取结果。</div>
+          <div class="span-gap"><span class="span-cell-label">原生留白与痛点</span><strong>“决策”与“输出”分离在不同兄弟 Span</strong>；后续轮次为节省开销不再重复携带完整历史对话。</div>
+        </div>
+
+        <div class="span-row bridge-row">
+          <div class="span-node span-depth-1">
+            <span class="span-kind kind-bridge">L1 · execute_tool · 委派桥接</span>
+            <strong><code>tool = task</code>（委派 <code>code-implementer</code>）</strong>
+            <small>span = 8c2f9c9cf6823688 · parent = 2637c445</small>
+          </div>
+          <div class="span-have"><span class="span-cell-label">原生携带属性</span><code>gen_ai.tool.call.arguments</code> 完整保存主规划师下发的子任务研发契约 <code>prompt</code>；<code>result</code> 保存子 Agent 最终返回摘要。</div>
+          <div class="span-gap"><span class="span-cell-label">原生留白与痛点</span>充当主、子两棵评估子树的<strong>物理分界桥</strong>：对主 Agent 是一次高层工具调用，对子 Agent 则是唯一真实任务输入源。</div>
+        </div>
+
+        <div class="span-row child-root-row">
+          <div class="span-node span-depth-2">
+            <span class="span-kind kind-root">L2 · invoke_agent · 嵌套子根</span>
+            <strong><code>code-implementer</code></strong>
+            <small>span = 45be39dd7317874f · parent = 8c2f9c9c</small>
+          </div>
+          <div class="span-have"><span class="span-cell-label">原生携带属性</span>携带 <code>gen_ai.agent.name="code-implementer"</code> 与子任务完成后的末轮文本 <code>gen_ai.output.messages</code>。</div>
+          <div class="span-gap"><span class="span-cell-label">原生留白与痛点</span><strong>三处原生留白：</strong>无 <code>gen_ai.input.messages</code>、无顶层 <code>system</code> 角色指令、无中间工具轨迹与 <code>gen_ai.agent.id</code>。</div>
+        </div>
+
+        <div class="span-row">
+          <div class="span-node span-depth-3">
+            <span class="span-kind">L3 · chat ×5 + execute_tool ×5</span>
+            <strong>子 Agent 改码与验证子节点（<code>view / apply_patch / bash</code>）</strong>
+            <small>parent = 45be39dd7317874f（含 bash 下属 otel ×1）</small>
+          </div>
+          <div class="span-have"><span class="span-cell-label">原生携带属性</span>记录子模型各轮 <code>tool_call</code>、代码补丁原文、<code>unittest</code> 执行退出码与测试通过标准输出。</div>
+          <div class="span-gap"><span class="span-cell-label">原生留白与痛点</span><code>apply_patch</code> 入参为 Freeform 原始补丁文本而非 JSON 对象；若直接按标准 JSON 解析会被静默丢弃。</div>
+        </div>
+      </div>
+
+      <div class="track-compare">
+        <article class="track-card">
+          <div class="track-card-head">
+            <h3>观测轨加工 · 发往 Foundry Tracing</h3>
+            <span class="inline-tag">保持 29-Span 原树</span>
+          </div>
+          <p class="section-intro" style="margin-top:0;font-size:13.8px">经本地 <code>:14318</code> Collector 写入 Application Insights <code>dependencies</code> 表，目标是在门户完整还原父子调用瀑布图且不触发云端断尾截断：</p>
+          <ol class="pipe-list">
+            <li><strong>剥离外层宿主提示（<code>clean_messages</code>）：</strong>剔除 <code>reasoning</code> / <code>thinking</code> / <code>compaction</code> 内部推理块与 CLI 宿主外围系统提示，仅保留与仓库 <code>.agent.md</code> 哈希匹配的自定义角色策略正文。</li>
+            <li><strong>8 KiB 语法树梯级压缩（<code>observability_entries</code>）：</strong>针对 App Insights 单属性 <code>8 KiB</code> 上限，按 JSON 语法树将长文本依 <code>512 → 128 → 32 → 0</code> 字符梯级裁剪、瘦身工具定义为 <code>{"type":"function","name":...}</code> 并打标 <code>eval.observability.compacted="true"</code>，确保入库恒为合法 JSON。</li>
+            <li><strong>Collector 稳定身份补齐（<code>collector-mapping-v1</code>）：</strong><code>otelcol-contrib</code> 校验项目命名空间后，仅在 <code>invoke_agent</code> 的 <code>gen_ai.agent.id</code> 为空时补齐为 <code>gen_ai.agent.name</code>（<code>spec-planner</code> / <code>code-implementer</code>），严禁改动原生 <code>traceId</code>、<code>spanId</code> 与父子指针。</li>
+          </ol>
+        </article>
+
+        <article class="track-card track-eval">
+          <div class="track-card-head">
+            <h3>评估轨拼接 · 发往 Foundry Evaluations</h3>
+            <span class="inline-tag tag-proposed">5 步无损跨 Span 缝合</span>
+          </div>
+          <p class="section-intro" style="margin-top:0;font-size:13.8px">由 <code>trace_content.invocation_sample()</code> 基于本地 <code>&lt;= 1 MiB</code> 无损存储分别对主、子根 Span 独立执行五步跨 Span 拼接，生成两份互不串味的 <code>jsonl</code> 评估样本：</p>
+          <ol class="pipe-list">
+            <li><strong>子树边界硬隔离（<code>invocation_entries</code>）：</strong>从目标 <code>invoke_agent</code> 向下收集后代，<strong>遇到嵌套子 <code>invoke_agent</code> 立即停止下潜</strong>——主样本仅含高层 <code>task</code> 委派调用与汇总返回，绝不混入子 Agent 的 <code>apply_patch</code> 与 <code>bash</code>。</li>
+            <li><strong>子输入与策略回填（<code>_delegated_parent_task</code>）：</strong>针对嵌套子根无输入消息的特征，向上回溯父 <code>execute_tool(task)</code> 提取 <code>arguments.prompt</code> 注入为子任务 <code>user</code> 消息，并从首个子 <code>chat</code> 或匹配的 <code>.agent.md</code> 补齐顶层 <code>system</code> 指令。</li>
+            <li><strong><code>tool_call_id</code> 跨 Span 精确配对：</strong>将各轮 <code>chat.output.messages</code> 中的 <code>tool_call</code> 与平行 <code>execute_tool</code> 的 <code>gen_ai.tool.call.result</code> 按 <code>id</code> 一一核验对齐，自动解包 <code>{"content": ...}</code> 外壳并将 <code>apply_patch</code> 原文包装为 <code>{"raw_arguments": "..."}</code>。</li>
+            <li><strong>工具定义去重与扁平化：</strong>遍历当前子树内所有 <code>chat</code> Span 的 <code>gen_ai.tool.definitions</code>，校验同名定义无冲突后统一展开为 Foundry Agent 评估器要求的扁平函数 Schema。</li>
+            <li><strong>纳秒级时间轴重排：</strong>按 <code>chat.startTimeUnixNano</code>（发起调用）与 <code>execute_tool.endTimeUnixNano</code>（返回结果）严格排序生成交错 <code>assistant ↔ tool</code> 轨迹，末尾衔接 <code>invoke_agent</code> 最终回复，输出标准 <code>{query, response, tool_definitions}</code>。</li>
+          </ol>
+        </article>
+      </div>
+
+      <div class="callout callout-ok">
+        <p style="margin-top:0"><strong>评估组路由与 Foundry 门户查看指引：</strong>配置期（<code>configure-multi-agent</code>）按 <code>{agent_name}-{main|child}-agentic-suite</code> 命名创建主、子评估组并将 <code>main_eval_id</code> / <code>child_eval_id</code> 固化至 <code>results/auto-eval/config.json</code>；运行期按 <code>agentStop</code>（根 Span → <code>main</code> 组）与 <code>subagentStop</code>（嵌套子 Span → <code>child</code> 组）自动分流，提交前经 <code>check_group()</code> 强校验远端 Schema、9 项评估器与裁判模型一致后在同组内追加 <code>evalrun_*</code>。</p>
+        <p>由于评估轨采用 <code>data_source.type = "jsonl"</code> 提交本地无损缝合样本，Foundry 不会向 Application Insights 反写绑定 <code>operation_Id</code> 的 <code>gen_ai.evaluation.result</code> 事件——因此<strong>检视 29-Span 完整父子调用树请前往 Tracing（追踪）页，检视主/子各自 9 项无损评分请前往 Build → Evaluations（评估）页对应评估组</strong>（评估列表最右列显示评估组首次创建时间，点击「上次运行」链接或进入组内即可查看最新一次运行明细）。</p>
+      </div>
+    </section>
+
     <section class="section" id="evidence" aria-labelledby="evidence-title">
       <div class="section-head"><div><span class="eyebrow">Evidence &amp; 9 built-in evaluators</span><h2 id="evidence-title">四层身份隔离，九项内置评估器。</h2></div><span class="inline-tag">9 评估器 · 14 项细分指标</span></div>
       <div class="split">
@@ -438,6 +576,7 @@
         </table>
       </div>
       <div class="callout callout-warn"><strong>实测揭示的核心治理价值：</strong>第一，<strong>主 Agent 9/9 全通不代表子 Agent 必然合规</strong>——若仅对整条 Trace 做顶层汇总评估，子调用缺失文件修改证据的隐患会被“主 Agent 复核通过 + pytest 退出码 0”完全掩盖；第二，Judge 对“无编辑工具证据却宣称已改码”给出的 <code>0.0</code> 证明了跨 Span 工具证据完整性（现已通过 <code>apply_patch</code> Freeform 兼容彻底补齐并经 31 项单测验证）是可信评分的前提。</div>
+      <div class="callout callout-ok"><strong>补丁修复后的 29-Span 复测闭环（<code>Trace 01ba2dd2cc773007b3953af868b749d9</code>）：</strong>在启用父 <code>task</code> 委派回填与 <code>apply_patch</code> Freeform 参数封装后，对新增 <code>compute_route_slack</code> 纯函数及单测的双 Agent 真实研发链路复测显示：子调用 <code>code-implementer</code>（<code>span = 45be39dd7317874f</code>）在 <code>code-implementer-child-agentic-suite</code> 评估组达成 <strong>9/9 评估器全部通过（<code>verdict = passed</code>）</strong>；主调用 <code>spec-planner</code>（<code>span = 2637c4452a09d290</code>）同样 9 项零报错完成（<code>errored = 0</code>），其中 <code>tool_call_success</code> 还精准捕捉到主 Agent 首轮全量读取大测试文件触发超限提示后自动改用分段读取的真实细节，印证了跨 Span 工具结果缝合的毫秒级保真度。</div>
     </section>
 
     <section class="section" id="snapshot" aria-labelledby="snapshot-title">
