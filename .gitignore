@@ -8,4 +8,5 @@ captures/
 *.key
 *.token
 user_logs.txt
+.copilot-azure/
 

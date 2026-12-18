@@ -81,6 +81,39 @@ if [[ ! -f "${TOKEN_FILE}" ]]; then
   chmod 0600 "${TOKEN_FILE}"
 fi
 SERVER_BEARER_TOKEN="$(tr -d '[:space:]' < "${TOKEN_FILE}")"
+DASHBOARD_TOKEN_FILE="${DASHBOARD_TOKEN_FILE:-${CLIENT_DIR}/dashboard.token}"
+DASHBOARD_HISTORY_FILE="${DASHBOARD_HISTORY_FILE:-${CLIENT_DIR}/dashboard-history.json}"
+DASHBOARD_BEARER_TOKEN=""
+if [[ -f "${DASHBOARD_TOKEN_FILE}" ]]; then
+  DASHBOARD_BEARER_TOKEN="$(tr -d '\r\n' < "${DASHBOARD_TOKEN_FILE}")"
+  if [[ ! "${DASHBOARD_BEARER_TOKEN}" =~ ^[[:xdigit:]]{64}$ || "${DASHBOARD_BEARER_TOKEN}" == "${SERVER_BEARER_TOKEN}" ]]; then
+    echo "Expected a distinct 256-bit hex dashboard token in ${DASHBOARD_TOKEN_FILE}" >&2
+    exit 1
+  fi
+fi
+DASHBOARD_PARAM_FILE="$(mktemp "${TMPDIR:-/tmp}/foundry-eval-dashboard-params.XXXXXX")"
+BUILD_CTX=""
+cleanup_deploy() {
+  rm -f -- "${DASHBOARD_PARAM_FILE}"
+  if [[ -n "${BUILD_CTX}" ]]; then
+    rm -rf -- "${BUILD_CTX}"
+  fi
+}
+trap cleanup_deploy EXIT
+DASHBOARD_BEARER_TOKEN="${DASHBOARD_BEARER_TOKEN}" python3 - "${DASHBOARD_HISTORY_FILE}" > "${DASHBOARD_PARAM_FILE}" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+
+history_path = Path(sys.argv[1])
+history = json.dumps(json.loads(history_path.read_text()), separators=(",", ":")) if history_path.is_file() else ""
+print(json.dumps({
+    "dashboardBearerToken": {"value": os.environ["DASHBOARD_BEARER_TOKEN"]},
+    "dashboardHistory": {"value": history},
+}))
+PY
+unset DASHBOARD_BEARER_TOKEN
 
 echo "Target Subscription : ${CFG_SUBSCRIPTION_ID}"
 echo "Resource Group      : ${RESOURCE_GROUP} (${LOCATION})"
@@ -120,10 +153,6 @@ else
 
   echo "[3/6] Building container image remotely in Azure Container Registry (${FULL_IMAGE})..."
   BUILD_CTX="$(mktemp -d)"
-  cleanup_ctx() {
-    rm -rf "${BUILD_CTX}"
-  }
-  trap cleanup_ctx EXIT
   cp "${REPO_ROOT}/.dockerignore" "${BUILD_CTX}/.dockerignore"
   mkdir -p \
     "${BUILD_CTX}/scripts" \
@@ -168,8 +197,8 @@ APP_JSON="$(az deployment group create \
     mainAgentName="${CFG_MAIN_AGENT}" \
     childAgentName="${CFG_CHILD_AGENT}" \
     serverBearerToken="${SERVER_BEARER_TOKEN}" \
+  --parameters "@${DASHBOARD_PARAM_FILE}" \
   --query "properties.outputs" -o json)"
-
 APP_FQDN="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["appFqdn"]["value"])' <<< "${APP_JSON}")"
 REMOTE_URL="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["appUrl"]["value"])' <<< "${APP_JSON}")"
 

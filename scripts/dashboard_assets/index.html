@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Foundry 评估看板</title>
+  <link rel="stylesheet" href="/dashboard/dashboard.css">
+  <script defer src="/dashboard/dashboard.js"></script>
+</head>
+<body>
+  <main>
+    <header class="hero">
+      <p class="eyebrow">FOUNDRY / EVALUATIONS</p>
+      <h1>评估结果<span>与</span>原因分析</h1>
+      <p>区分质量未达标、不可评分和运行异常。结论以评估结果和 Worker 记录为准。</p>
+    </header>
+    <form id="login" class="panel login">
+      <h2>查看评估数据</h2>
+      <label for="token">看板只读令牌</label>
+      <div class="controls">
+        <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+        <button type="submit">打开看板</button>
+      </div>
+      <p class="muted">令牌只保留在当前页面内存中；刷新页面需要重新输入。</p>
+    </form>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <section id="workspace" hidden aria-label="评估概览">
+      <div class="toolbar">
+        <label>评估轨道
+          <select id="route">
+            <option value="">全部轨道</option>
+            <option value="main">主轨</option>
+            <option value="child">子轨</option>
+          </select>
+        </label>
+        <button id="refresh" type="button">刷新结果</button>
+        <button id="logout" type="button" class="plain">退出</button>
+      </div>
+      <div id="summary" class="summary" aria-label="轨道统计"></div>
+      <section id="history-panel" class="panel issues" hidden aria-labelledby="history-title">
+        <h2 id="history-title">Foundry 历史报告</h2>
+        <p id="history-count" class="muted"></p>
+        <ul id="history" class="tasks"></ul>
+      </section>
+      <section class="panel issues">
+        <h2>近期常见未通过指标</h2>
+        <p id="analysis-count" class="muted"></p>
+        <ul id="analysis"></ul>
+      </section>
+      <section class="panel issues">
+        <h2>常见运行问题</h2>
+        <p class="muted">按 Worker 记录的原因统计前五项，不包含已完成但未通过的质量评估。</p>
+        <ul id="issues"></ul>
+      </section>
+      <div class="columns">
+        <section class="panel" aria-labelledby="task-title">
+          <div class="heading">
+            <h2 id="task-title">评估任务</h2>
+            <label>结果
+              <select id="outcome">
+                <option value="">全部</option>
+                <option value="passed">通过</option>
+                <option value="not_passed">未通过</option>
+                <option value="unscorable">不可评分</option>
+                <option value="failed">执行失败</option>
+                <option value="needs_reconciliation">待核对</option>
+                <option value="pending">进行中</option>
+                <option value="ignored">已忽略</option>
+              </select>
+            </label>
+          </div>
+          <ul id="tasks" class="tasks"></ul>
+          <nav class="pagination" aria-label="任务分页">
+            <button type="button" id="prev" class="plain">上一页</button>
+            <span id="page-label"></span>
+            <button type="button" id="next" class="plain">下一页</button>
+          </nav>
+        </section>
+        <section class="panel detail" aria-labelledby="detail-title">
+          <h2 id="detail-title">指标与证据</h2>
+          <div id="detail" aria-live="polite">
+            <p class="muted">选择一条任务，查看评分、阈值和评估器理由。</p>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

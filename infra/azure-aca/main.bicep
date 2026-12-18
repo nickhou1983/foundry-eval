@@ -48,6 +48,13 @@ param childAgentName string = 'code-implementer'
 @secure()
 param serverBearerToken string = ''
 
+@description('Separate read-only dashboard bearer token. Empty disables the dashboard.')
+@secure()
+param dashboardBearerToken string = ''
+
+@description('Optional JSON list of verified historical Foundry run references; never include report contents.')
+param dashboardHistory string = ''
+
 @description('Resource tags')
 param tags object = {
   workload: 'foundry-eval-server'
@@ -190,12 +197,17 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
           identity: 'system'
         }
       ]
-      secrets: [
+      secrets: concat([
         {
           name: 'server-bearer-token'
           value: serverBearerToken
         }
-      ]
+      ], empty(dashboardBearerToken) ? [] : [
+        {
+          name: 'dashboard-bearer-token'
+          value: dashboardBearerToken
+        }
+      ])
       ingress: {
         external: true
         allowInsecure: false
@@ -240,7 +252,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               mountPath: '/var/lib/foundry-eval/volume'
             }
           ]
-          env: [
+          env: concat([
             {
               name: 'AZURE_AI_PROJECT_ENDPOINT'
               value: projectEndpoint
@@ -285,7 +297,17 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               name: 'PYTHONUNBUFFERED'
               value: '1'
             }
-          ]
+          ], empty(dashboardBearerToken) ? [] : [
+            {
+              name: 'FOUNDRY_EVAL_DASHBOARD_TOKEN'
+              secretRef: 'dashboard-bearer-token'
+            }
+          ], empty(dashboardBearerToken) || empty(dashboardHistory) ? [] : [
+            {
+              name: 'FOUNDRY_EVAL_DASHBOARD_HISTORY'
+              value: dashboardHistory
+            }
+          ])
           probes: [
             {
               type: 'Startup'

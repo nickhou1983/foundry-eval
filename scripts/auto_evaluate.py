@@ -16,6 +16,7 @@ import time
 from types import SimpleNamespace
 from uuid import UUID
 
+from scripts.eval_dashboard import Dashboard, FoundryHistory
 from scripts.evaluate import ROOT, equal_json, fetch_results, get_cloud_client
 from scripts.evaluate_trace import evaluation_payload, verify_ingestion
 from scripts.external_agent import (
@@ -1339,6 +1340,9 @@ def worker(args):
     behind_tls_proxy = bool(getattr(args, "behind_tls_proxy", False))
     token_file = getattr(args, "token_file", None)
     bearer_token = load_bearer_token(token_file)
+    dashboard_token = load_bearer_token(env_name="FOUNDRY_EVAL_DASHBOARD_TOKEN")
+    if dashboard_token is not None and (bearer_token is None or dashboard_token == bearer_token):
+        raise AutomationError("The dashboard requires a token distinct from the worker bearer token")
     if behind_tls_proxy and bearer_token is None:
         raise AutomationError(
             "Running worker with --behind-tls-proxy requires --token-file or FOUNDRY_EVAL_SERVER_TOKEN"
@@ -1350,6 +1354,10 @@ def worker(args):
     if not behind_tls_proxy and (getattr(args, "cert", None) is None or getattr(args, "key", None) is None):
         raise AutomationError("--cert and --key are required unless --behind-tls-proxy is specified")
     config = authorized(configuration(args.state))
+    history = None
+    history_manifest = os.environ.get("FOUNDRY_EVAL_DASHBOARD_HISTORY")
+    if dashboard_token is not None and history_manifest:
+        history = FoundryHistory(config["endpoint"], config["main_eval_id"], config["child_eval_id"], history_manifest)
     from azure.core.exceptions import AzureError, ServiceRequestError, ServiceResponseError
     from openai import APIError, APIConnectionError
 
@@ -1377,6 +1385,7 @@ def worker(args):
             on_hook=lambda event, payload, traceparent: enqueue(args.state, event, payload, traceparent),
             bearer_token=bearer_token,
             on_status=lambda: status_summary(args.state),
+            dashboard=Dashboard(args.state, dashboard_token, history) if dashboard_token is not None else None,
         )
         with ThreadingHTTPServer((bind_host, args.port), handler) as server:
             if context is not None:

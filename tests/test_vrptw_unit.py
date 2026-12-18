@@ -4,8 +4,8 @@ import unittest
 
 from vrptw import (
     Customer, compute_route_distance_breakdown, compute_route_load_profile,
-    compute_route_slack, find_unserved_customers, inspect_route_timing,
-    solve_vrptw, summarize_solution,
+    compute_route_round_trip_distance, compute_route_slack, find_unserved_customers,
+    inspect_route_timing, solve_vrptw, summarize_solution,
 )
 
 
@@ -1391,6 +1391,109 @@ class FindUnservedCustomersTests(unittest.TestCase):
                         find_unserved_customers(routes, customers),
                         find_unserved_customers(routes, self.customers),
                     )
+
+
+class ComputeRouteRoundTripDistanceTests(unittest.TestCase):
+    def setUp(self):
+        self.customers = [
+            Customer(0, 0, 0, 0, 100),
+            Customer(3, 0, 1, 0, 100),
+            Customer(3, 4, 1, 0, 100),
+            Customer(0, 4, 1, 0, 100),
+        ]
+
+    def test_example_round_trip_and_float_output(self):
+        result = compute_route_round_trip_distance([1, 2], self.customers)
+        self.assertEqual(result, 12.0)
+        self.assertIs(type(result), float)
+
+    def test_single_customer_includes_return(self):
+        self.assertEqual(
+            compute_route_round_trip_distance([2], self.customers), 10.0,
+        )
+
+    def test_three_customer_permutations_preserve_visit_order(self):
+        self.assertEqual(
+            compute_route_round_trip_distance([1, 2, 3], self.customers),
+            14.0,
+        )
+        self.assertEqual(
+            compute_route_round_trip_distance([1, 3, 2], self.customers),
+            16.0,
+        )
+
+    def test_empty_route_and_depot_only_return_float_zero(self):
+        for customers in (self.customers, self.customers[:1]):
+            with self.subTest(customers=customers):
+                result = compute_route_round_trip_distance([], customers)
+                self.assertEqual(result, 0.0)
+                self.assertIs(type(result), float)
+
+    def test_missing_depot_rejected_with_empty_or_nonempty_route(self):
+        for route in ([], [1]):
+            with self.subTest(route=route):
+                with self.assertRaises(ValueError):
+                    compute_route_round_trip_distance(route, iter(()))
+
+    def test_invalid_index_types_rejected_before_coordinate_access(self):
+        customers = [replace(customer, x=None) for customer in self.customers]
+        for index in (True, False, 1.0, "1", None, complex(1)):
+            with self.subTest(index=index):
+                with self.assertRaises(TypeError):
+                    compute_route_round_trip_distance([1, index], customers)
+
+    def test_invalid_indices_and_duplicates_before_coordinate_access(self):
+        customers = [replace(customer, x=None) for customer in self.customers]
+        for route in ([0], [-1], [4], [100], [1, 1], [1, 2, 1], [1, 4]):
+            with self.subTest(route=route):
+                with self.assertRaises(ValueError):
+                    compute_route_round_trip_distance(route, customers)
+
+    def test_iterables_supported_and_inputs_not_modified(self):
+        route = [1, 3, 2]
+        original_route, original_customers = route[:], self.customers[:]
+        for route_input, customers_input in (
+            (route, self.customers),
+            (tuple(route), tuple(self.customers)),
+            (iter(route), iter(self.customers)),
+        ):
+            self.assertEqual(
+                compute_route_round_trip_distance(route_input, customers_input),
+                16.0,
+            )
+        self.assertEqual(route, original_route)
+        self.assertEqual(self.customers, original_customers)
+
+    def test_only_visited_coordinates_affect_distance(self):
+        customers = [
+            replace(customer, demand=None, ready="invalid", due=-1,
+                    service=float("nan"))
+            for customer in self.customers
+        ]
+        customers[3] = replace(customers[3], x=None, y="invalid")
+        self.assertEqual(
+            compute_route_round_trip_distance([1, 2], customers), 12.0,
+        )
+        self.assertEqual(compute_route_round_trip_distance(
+            [], [replace(customers[0], x=None, y=None)],
+        ), 0.0)
+
+    def test_zero_negative_fractional_and_large_integer_coordinates(self):
+        offset = 10 ** 400
+        for depot_xy, customer_xy, expected in (
+            ((-3, -4), (-3, -4), 0.0),
+            ((-1.5, -2.0), (1.5, 2.0), 10.0),
+            ((offset, offset), (offset + 3, offset + 4), 10.0),
+        ):
+            with self.subTest(depot_xy=depot_xy, customer_xy=customer_xy):
+                customers = [
+                    replace(self.customers[0], x=depot_xy[0], y=depot_xy[1]),
+                    replace(self.customers[1],
+                            x=customer_xy[0], y=customer_xy[1]),
+                ]
+                result = compute_route_round_trip_distance([1], customers)
+                self.assertEqual(result, expected)
+                self.assertIs(type(result), float)
 
 
 if __name__ == "__main__":

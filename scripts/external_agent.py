@@ -212,7 +212,8 @@ def trace_record(agent_id, spans, trace_id, agent_name, policy=None, require_com
     }
 
 
-def make_handler(output, policy=None, on_trace=None, on_error=None, on_hook=None, bearer_token=None, on_status=None):
+def make_handler(output, policy=None, on_trace=None, on_error=None, on_hook=None, bearer_token=None,
+                 on_status=None, dashboard=None):
     expected_token = None
     if bearer_token is not None:
         if (not isinstance(bearer_token, str)
@@ -255,6 +256,10 @@ def make_handler(output, policy=None, on_trace=None, on_error=None, on_hook=None
             return False
 
         def do_GET(self):
+            path, _, query = self.path.partition("?")
+            if dashboard is not None and (path == "/dashboard" or path.startswith("/dashboard/")):
+                dashboard.handle(self, path, query)
+                return
             if self.path == "/healthz":
                 self._send_json(200, b'{"status":"ok"}')
                 return

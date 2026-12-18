@@ -45,3 +45,22 @@ chmod +x deployment/azure-aca/deploy.sh deployment/azure-aca/entrypoint.sh
    python3 -m scripts.auto_evaluate status --remote-client
    ```
    `status --remote-client` 返回每条任务的 `route`（`main` / `child`）、`status`、`eval_id`、`run_id`（`evalrun_...`）与 `verdict`。
+
+## 只读评估看板
+
+在 ACA 的 HTTPS 地址后加 `/dashboard`，输入独立的看板令牌。不要使用上报令牌；看板令牌不能调用 Hook、OTLP 或原有状态 API。看板令牌不会保存在浏览器存储中。
+
+- 通过率 = 通过 ÷（通过 + 未通过）。轨道筛选影响统计；结果筛选只影响任务列表。
+- 「未通过」是评估器给出的质量判定；「不可评分」「执行失败」「待核对」单独统计。近期失败指标最多分析同轨最近 12 条未通过任务，跳过超过 1 MiB 或无法归属的结果，并显示实际分析条数。点击任务查看 Worker 原因，以及匹配到该任务的主指标、子指标、评分、阈值和评估器理由（详情文件上限 8 MiB）。
+- 页面从现有 Worker 的 SQLite 索引和 `tasks/<id>/results.json` 读取，不重新发起评估，不返回原始 Trace、提示词或模型回复。评估器理由本身可能引用样本，请只将看板令牌提供给获准查看这些数据的人。
+
+首次部署时，可生成独立令牌再运行上面的部署脚本；未提供令牌时默认不启用看板。已有线上 Worker 应更新镜像和看板配置，**不要为了增加看板重跑基础设施阶段**。
+
+```bash
+mkdir -p results/azure-aca/client
+(umask 077; set -C; openssl rand -hex 32 > results/azure-aca/client/dashboard.token)
+```
+
+完整部署脚本读取该文件（可用 `DASHBOARD_TOKEN_FILE` 指定其他路径）；Bicep 的 `dashboardBearerToken` 是安全参数，对应 ACA `dashboard-bearer-token` Secret 和 `FOUNDRY_EVAL_DASHBOARD_TOKEN` 环境变量。
+
+如果提供经过验证的历史报告索引（默认 `results/azure-aca/client/dashboard-history.json`，或通过 `DASHBOARD_HISTORY_FILE` 指定），看板会单独显示这些已完成的 Foundry 报告，不并入当前 Worker 统计。索引只包含 `route`、`run_id`、`outcome` 和 Unix 时间戳 `updated`，不应包含原始评估内容。打开历史详情时使用 ACA 托管身份只读查询原有 Foundry 评估组。不应用这个索引替代 Worker 的 Blob 备份。

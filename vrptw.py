@@ -112,6 +112,38 @@ def find_unserved_customers(routes, customers):
     }
 
 
+def compute_route_round_trip_distance(route, customers) -> float:
+    """Return depot-to-route-to-depot Euclidean distance using only coordinates.
+
+    Route indices must be unique integers > 0, excluding bools. Invalid index
+    types raise TypeError; missing depot, invalid indices, and duplicates raise
+    ValueError. Inputs may be iterables and are not modified.
+    """
+    customers = tuple(customers)
+    if not customers:
+        raise ValueError("At least a depot is required")
+    route = tuple(route)
+    seen = set()
+    for index in route:
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError("Route indices must be integers")
+        if index <= 0 or index >= len(customers):
+            raise ValueError("Route index out of range")
+        if index in seen:
+            raise ValueError("Duplicate customer index")
+        seen.add(index)
+
+    if not route:
+        return 0.0
+    depot = previous = customers[0]
+    distance = 0.0
+    for index in route:
+        customer = customers[index]
+        distance += hypot(customer.x - previous.x, customer.y - previous.y)
+        previous = customer
+    return distance + hypot(depot.x - previous.x, depot.y - previous.y)
+
+
 def inspect_route_timing(route, customers):
     """Inspect service-start windows and depot return without changing inputs.
 
