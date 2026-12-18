@@ -824,3 +824,30 @@ python3 vrptw.py
 ```bash
 python3 -m unittest discover -s tests -p 'test_vrptw.py' -v
 ```
+
+## Azure 独立双轨评估服务器部署
+
+若不希望在每台开发机维护 `.venv`、`otelcol-contrib` 二进制与 `az login` 会话，可将 **Python OTLP/Hook 网关 + 评估 Worker + `otelcol-contrib` `v0.166.0` + SQLite 队列** 独立部署到 Azure 云端（通过 System-Assigned Managed Identity 免密对接 Application Insights 与 Microsoft Foundry）。仓库同时提供两套基础设施方案：
+
+### 方案一：Azure Container Apps（SFI 无公网 IP / 无共享密钥合规推荐）
+
+适用于启用了订阅级 SFI 策略（禁止裸公网 IP `Microsoft.Network/publicIPAddresses`、禁用存储账户 Shared Key）的企业订阅，内置微软托管公共 CA HTTPS 证书，客户端无需信任自签名证书：
+
+```bash
+./deployment/azure-aca/deploy.sh
+./results/azure-aca/client/start-copilot-remote.sh --agent spec-planner
+python3 -m scripts.auto_evaluate status --remote-client
+```
+
+若客户端具有固定出口 IP，可通过 `ALLOWED_CIDR="x.x.x.x/32" ./deployment/azure-aca/deploy.sh` 叠加 ACA 入口 IP 白名单；在 Global Secure Access 等多出口动态轮换的企业云代理网络下，默认采用 TLS 1.2+ 与 256-bit Bearer Token（`hmac.compare_digest` 常数时间校验）鉴权。详见 [`deployment/azure-aca/README.md`](deployment/azure-aca/README.md)。
+
+### 方案二：Azure Ubuntu 24.04 VM（独立虚机方案）
+
+适用于允许独立 VNet + Static Public IP 的常规订阅：
+
+```bash
+./deployment/azure/deploy.sh
+./results/azure-vm/client/start-copilot-remote.sh --agent spec-planner
+```
+
+完整架构、NSG + TLS + Bearer Token 鉴权、客户端零依赖接入与 `.agent.md` 策略热同步说明见 [`deployment/azure/README.md`](deployment/azure/README.md)。

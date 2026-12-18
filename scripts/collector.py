@@ -82,6 +82,28 @@ def forward_entries(settings, entries, record, output, write_record):
     print(f"Collector accepted trace {record['trace_id']}; Azure ingestion is not yet verified.")
 
 
+def resolve_connection_string(project, resource_id):
+    env_value = os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING", "").strip()
+    if env_value:
+        return env_value
+    telemetry = getattr(project, "telemetry", None)
+    if telemetry is not None and hasattr(telemetry, "get_application_insights_connection_string"):
+        try:
+            sdk_value = (telemetry.get_application_insights_connection_string() or "").strip()
+            if sdk_value:
+                return sdk_value
+        except Exception:
+            pass
+    connection_string = subprocess.run(
+        ["az", "resource", "show", "--ids", resource_id,
+         "--query", "properties.ConnectionString", "--output", "tsv"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    if not connection_string or connection_string == "null":
+        raise ValueError("Application Insights connection string is unavailable")
+    return connection_string
+
+
 def run(args):
     from scripts.auto_evaluate import authorized, configuration, private_directory
     from scripts.evaluate import get_cloud_client
@@ -100,14 +122,8 @@ def run(args):
     credential, project = get_cloud_client()
     with credential, project:
         require_connection(project, config["application_insights_resource_id"])
-    connection_string = subprocess.run(
-        ["az", "resource", "show", "--ids", config["application_insights_resource_id"],
-         "--query", "properties.ConnectionString", "--output", "tsv"],
-        check=True, capture_output=True, text=True,
-    ).stdout.strip()
-    if not connection_string or connection_string == "null":
-        raise ValueError("Application Insights connection string is unavailable")
-    storage = RUNTIME / "storage"
+        connection_string = resolve_connection_string(project, config["application_insights_resource_id"])
+    storage = args.storage_dir.resolve()
     private_directory(storage)
     environment = {
         **os.environ,
@@ -141,6 +157,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=RUNTIME / "bin/otelcol-contrib")
     parser.add_argument("--cert", type=Path, default=ROOT / "captures/otel-cert.pem")
     parser.add_argument("--key", type=Path, default=ROOT / "captures/otel-key.pem")
+    parser.add_argument("--storage-dir", type=Path, default=RUNTIME / "storage")
     parser.add_argument("--validate", action="store_true")
     run(parser.parse_args())
 

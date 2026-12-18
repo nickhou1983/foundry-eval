@@ -1,0 +1,25 @@
+[Unit]
+Description=Foundry Evaluation OpenTelemetry Collector (Loopback mTLS -> Azure Monitor)
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=foundryeval
+Group=foundryeval
+WorkingDirectory=/opt/foundry-eval/repo
+EnvironmentFile=/etc/foundry-eval/server.env
+UMask=0077
+ExecStart=/opt/foundry-eval/venv/bin/python -m scripts.collector \
+  --state /var/lib/foundry-eval/state \
+  --binary /opt/foundry-eval/bin/otelcol-contrib \
+  --cert /etc/foundry-eval/collector-server-cert.pem \
+  --key /etc/foundry-eval/collector-server-key.pem \
+  --storage-dir /var/lib/foundry-eval/collector-storage
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

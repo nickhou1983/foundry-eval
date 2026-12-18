@@ -3,8 +3,9 @@ from math import hypot
 import unittest
 
 from vrptw import (
-    Customer, compute_route_slack, inspect_route_timing, solve_vrptw,
-    summarize_solution,
+    Customer, compute_route_distance_breakdown, compute_route_load_profile,
+    compute_route_slack, find_unserved_customers, inspect_route_timing,
+    solve_vrptw, summarize_solution,
 )
 
 
@@ -754,6 +755,642 @@ class ComputeRouteSlackTests(unittest.TestCase):
             "customer_slacks": [0.0], "depot_slack": 0.0,
             "min_slack": 0.0, "feasible": True,
         })
+
+
+class ComputeRouteDistanceBreakdownTests(unittest.TestCase):
+    def setUp(self):
+        self.customers = [
+            Customer(0, 0, 0, 0, 100),
+            Customer(3, 4, 1, 0, 100),
+            Customer(3, 0, 1, 0, 100),
+        ]
+
+    def test_noncollinear_route_order_and_return_split(self):
+        for route, legs, outbound, returning in (
+            ([1, 2], [5.0, 4.0, 3.0], 9.0, 3.0),
+            ([2, 1], [3.0, 4.0, 5.0], 7.0, 5.0),
+        ):
+            with self.subTest(route=route):
+                result = compute_route_distance_breakdown(route, self.customers)
+                self.assertEqual(result, {
+                    "leg_distances": legs,
+                    "outbound_distance": outbound,
+                    "return_distance": returning,
+                    "total_distance": 12.0,
+                })
+                self.assertEqual(len(result["leg_distances"]), len(route) + 1)
+
+    def test_single_customer_round_trip(self):
+        self.assertEqual(
+            compute_route_distance_breakdown([1], self.customers),
+            {
+                "leg_distances": [5.0, 5.0],
+                "outbound_distance": 5.0,
+                "return_distance": 5.0,
+                "total_distance": 10.0,
+            },
+        )
+
+    def test_empty_zero_fractional_negative_coordinates_and_output_types(self):
+        for route, customers, legs, outbound, returning in (
+            ([], self.customers[:1], [], 0.0, 0.0),
+            ([], self.customers, [], 0.0, 0.0),
+            ([1], [Customer(-1.5, -2, 0, 0, 0),
+                   Customer(-1.5, -2, 1, 0, 0)], [0.0, 0.0], 0.0, 0.0),
+            ([1], [Customer(-1.5, -2, 0, 0, 0),
+                   Customer(0, 0, 1, 0, 0)], [2.5, 2.5], 2.5, 2.5),
+        ):
+            with self.subTest(route=route, customers=customers):
+                result = compute_route_distance_breakdown(route, customers)
+                self.assertEqual(result, {
+                    "leg_distances": legs,
+                    "outbound_distance": outbound,
+                    "return_distance": returning,
+                    "total_distance": outbound + returning,
+                })
+                self.assertIs(type(result), dict)
+                self.assertIs(type(result["leg_distances"]), list)
+                for value in (result["leg_distances"] + [
+                    result["outbound_distance"], result["return_distance"],
+                    result["total_distance"],
+                ]):
+                    self.assertIs(type(value), float)
+
+    def test_iterables_inputs_and_results_are_independent(self):
+        route = [1, 2]
+        original_route, original_customers = route[:], self.customers[:]
+        expected = {
+            "leg_distances": [5.0, 4.0, 3.0],
+            "outbound_distance": 9.0,
+            "return_distance": 3.0,
+            "total_distance": 12.0,
+        }
+        first = compute_route_distance_breakdown(route, self.customers)
+        second = compute_route_distance_breakdown(
+            tuple(route), tuple(self.customers),
+        )
+        self.assertEqual(first, expected)
+        self.assertEqual(second, expected)
+        self.assertIsNot(first, second)
+        self.assertIsNot(first["leg_distances"], second["leg_distances"])
+        for route_input, customer_input in (
+            ((index for index in route), (c for c in self.customers)),
+            (iter(route), iter(self.customers)),
+        ):
+            self.assertEqual(
+                compute_route_distance_breakdown(route_input, customer_input),
+                expected,
+            )
+        first["leg_distances"][0] = -999.0
+        first["leg_distances"].clear()
+        first["total_distance"] = -999.0
+        self.assertEqual(second, expected)
+        self.assertEqual(
+            compute_route_distance_breakdown(route, self.customers), expected,
+        )
+        self.assertEqual(route, original_route)
+        self.assertEqual(self.customers, original_customers)
+        for before, after in zip(original_customers, self.customers):
+            self.assertIs(before, after)
+        empty_first = compute_route_distance_breakdown([], self.customers)
+        empty_second = compute_route_distance_breakdown([], self.customers)
+        self.assertIsNot(
+            empty_first["leg_distances"], empty_second["leg_distances"],
+        )
+        empty_first["leg_distances"].append(1.0)
+        self.assertEqual(empty_second["leg_distances"], [])
+
+    def test_invalid_coordinate_types_on_all_nodes_and_empty_route(self):
+        for index in range(len(self.customers)):
+            for field in ("x", "y"):
+                for value in (True, False, "1", None, complex(1)):
+                    for route in ([], [1]):
+                        with self.subTest(
+                            index=index, field=field, value=value, route=route,
+                        ):
+                            customers = self.customers[:]
+                            customers[index] = replace(
+                                customers[index], **{field: value},
+                            )
+                            with self.assertRaises(TypeError):
+                                compute_route_distance_breakdown(
+                                    route, customers,
+                                )
+
+    def test_nonfinite_coordinates_on_all_nodes_and_empty_route(self):
+        for index in range(len(self.customers)):
+            for field in ("x", "y"):
+                for value in (
+                    float("nan"), float("inf"), float("-inf"),
+                    10 ** 400, -10 ** 400,
+                ):
+                    for route in ([], [1]):
+                        with self.subTest(
+                            index=index, field=field, value=value, route=route,
+                        ):
+                            customers = self.customers[:]
+                            customers[index] = replace(
+                                customers[index], **{field: value},
+                            )
+                            with self.assertRaises(ValueError):
+                                compute_route_distance_breakdown(
+                                    route, customers,
+                                )
+
+    def test_empty_customers_and_invalid_indices(self):
+        for customers in ([], (), iter(())):
+            with self.subTest(customers=customers):
+                with self.assertRaises(ValueError):
+                    compute_route_distance_breakdown([], customers)
+        for index in (True, False, 1.0, "1", None, complex(1)):
+            with self.subTest(index=index):
+                with self.assertRaises(TypeError):
+                    compute_route_distance_breakdown([index], self.customers)
+        for route in ([0], [-1], [3], [100], [1, 1], [2, 1, 2]):
+            with self.subTest(route=route):
+                with self.assertRaises(ValueError):
+                    compute_route_distance_breakdown(route, self.customers)
+
+    def test_unrelated_fields_are_ignored(self):
+        for field in ("demand", "ready", "due", "service"):
+            for value in (
+                True, False, "invalid", None, complex(1), -1,
+                float("nan"), float("inf"), float("-inf"), 10 ** 400,
+            ):
+                with self.subTest(field=field, value=value):
+                    customers = [
+                        replace(customer, **{field: value})
+                        for customer in self.customers
+                    ]
+                    for route in ([], [1], [2, 1]):
+                        self.assertEqual(
+                            compute_route_distance_breakdown(route, customers),
+                            compute_route_distance_breakdown(
+                                route, self.customers,
+                            ),
+                        )
+
+    def test_large_integer_coordinates_preserve_small_differences(self):
+        offset = 10 ** 20
+        result = compute_route_distance_breakdown([1], [
+            Customer(offset, offset, 0, 0, 0),
+            Customer(offset + 3, offset + 4, 1, 0, 0),
+        ])
+        self.assertEqual(result, {
+            "leg_distances": [5.0, 5.0],
+            "outbound_distance": 5.0,
+            "return_distance": 5.0,
+            "total_distance": 10.0,
+        })
+
+    def test_integer_coordinate_difference_conversion_overflow(self):
+        with self.assertRaises(ValueError):
+            compute_route_distance_breakdown([1], [
+                Customer(-10 ** 308, 0, 0, 0, 0),
+                Customer(10 ** 308, 0, 1, 0, 0),
+            ])
+
+    def test_float_coordinate_difference_overflow(self):
+        with self.assertRaises(ValueError):
+            compute_route_distance_breakdown([1], [
+                Customer(-1e308, 0, 0, 0, 0),
+                Customer(1e308, 0, 1, 0, 0),
+            ])
+
+    def test_hypot_overflow(self):
+        with self.assertRaises(ValueError):
+            compute_route_distance_breakdown([1], [
+                self.customers[0],
+                Customer(1.3e308, 1.3e308, 1, 0, 0),
+            ])
+
+    def test_outbound_sum_overflow_with_finite_legs(self):
+        # Outbound legs are each 1e308; return is zero. All legs are finite.
+        customers = [
+            self.customers[0],
+            Customer(1e308, 0, 1, 0, 0),
+            Customer(0, 0, 1, 0, 0),
+        ]
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            self.assertEqual(
+                hypot(customers[a].x - customers[b].x,
+                      customers[a].y - customers[b].y),
+                0.0 if (a, b) == (2, 0) else 1e308,
+            )
+        with self.assertRaises(ValueError):
+            compute_route_distance_breakdown([1, 2], customers)
+
+    def test_total_sum_overflow_with_finite_outbound_and_return(self):
+        customers = [self.customers[0], Customer(1e308, 0, 1, 0, 0)]
+        self.assertEqual(hypot(customers[1].x, customers[1].y), 1e308)
+        with self.assertRaises(ValueError):
+            compute_route_distance_breakdown([1], customers)
+
+
+class ComputeRouteLoadProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.customers = [
+            Customer(0, 0, 0, 0, 100),
+            Customer(1, 0, 1.25, 0, 100),
+            Customer(2, 0, 2.5, 0, 100),
+            Customer(3, 0, 0, 0, 100),
+            Customer(4, 0, 4, 0, 100),
+        ]
+
+    def test_out_of_order_fractional_loads_and_exact_output_types(self):
+        result = compute_route_load_profile([2, 4, 1], self.customers, 10)
+        self.assertEqual(result, {
+            "cumulative_loads": [2.5, 6.5, 7.75],
+            "total_load": 7.75,
+            "remaining_capacity": 2.25,
+            "feasible": True,
+        })
+        self.assertIs(type(result), dict)
+        self.assertIs(type(result["cumulative_loads"]), list)
+        self.assertIs(type(result["feasible"]), bool)
+        for value in result["cumulative_loads"] + [
+            result["total_load"], result["remaining_capacity"],
+        ]:
+            self.assertIs(type(value), float)
+
+    def test_capacity_boundaries_and_overload_continues(self):
+        for capacity, remaining, feasible in (
+            (9, 1.25, True), (7.75, 0.0, True), (1, -6.75, False),
+        ):
+            with self.subTest(capacity=capacity):
+                self.assertEqual(
+                    compute_route_load_profile([2, 4, 1], self.customers, capacity),
+                    {
+                        "cumulative_loads": [2.5, 6.5, 7.75],
+                        "total_load": 7.75,
+                        "remaining_capacity": remaining,
+                        "feasible": feasible,
+                    },
+                )
+
+    def test_empty_route_depot_only_and_zero_demand(self):
+        for route, customers, loads in (
+            ([], self.customers, []),
+            ([], self.customers[:1], []),
+            ([3], self.customers, [0.0]),
+        ):
+            with self.subTest(route=route, customers=customers):
+                result = compute_route_load_profile(route, customers, 2)
+                self.assertEqual(result, {
+                    "cumulative_loads": loads,
+                    "total_load": 0.0,
+                    "remaining_capacity": 2.0,
+                    "feasible": True,
+                })
+                for value in result["cumulative_loads"] + [
+                    result["total_load"], result["remaining_capacity"],
+                ]:
+                    self.assertIs(type(value), float)
+
+    def test_iterables_inputs_and_output_lists_are_independent(self):
+        route = [2, 1, 3]
+        original_route, original_customers = route[:], self.customers[:]
+        expected = {
+            "cumulative_loads": [2.5, 3.75, 3.75],
+            "total_load": 3.75,
+            "remaining_capacity": 1.25,
+            "feasible": True,
+        }
+        first = compute_route_load_profile(route, self.customers, 5)
+        second = compute_route_load_profile(tuple(route), tuple(self.customers), 5)
+        self.assertEqual(first, expected)
+        self.assertEqual(second, expected)
+        self.assertEqual(compute_route_load_profile(
+            (index for index in route), (c for c in self.customers), 5,
+        ), expected)
+        self.assertEqual(compute_route_load_profile(
+            iter(route), iter(self.customers), 5,
+        ), expected)
+        self.assertIsNot(first["cumulative_loads"], second["cumulative_loads"])
+        first["cumulative_loads"].clear()
+        self.assertEqual(second, expected)
+        self.assertEqual(compute_route_load_profile(route, self.customers, 5), expected)
+        self.assertEqual(route, original_route)
+        self.assertEqual(self.customers, original_customers)
+        for before, after in zip(original_customers, self.customers):
+            self.assertIs(before, after)
+        empty_first = compute_route_load_profile([], self.customers, 5)
+        empty_second = compute_route_load_profile([], self.customers, 5)
+        self.assertIsNot(
+            empty_first["cumulative_loads"], empty_second["cumulative_loads"],
+        )
+        empty_first["cumulative_loads"].append(1.0)
+        self.assertEqual(empty_second["cumulative_loads"], [])
+
+    def test_invalid_capacity_types_and_values_including_empty_route(self):
+        for route in ([], [1]):
+            for capacity in (True, False, "1", None, complex(1)):
+                with self.subTest(route=route, capacity=capacity):
+                    with self.assertRaises(TypeError):
+                        compute_route_load_profile(route, self.customers, capacity)
+            for capacity in (
+                0, -1, float("nan"), float("inf"), float("-inf"),
+                10 ** 400, -10 ** 400,
+            ):
+                with self.subTest(route=route, capacity=capacity):
+                    with self.assertRaises(ValueError):
+                        compute_route_load_profile(route, self.customers, capacity)
+
+    def test_invalid_demand_types_on_all_nodes_including_empty_route(self):
+        for index in range(len(self.customers)):
+            for value in (True, False, "1", None, complex(1)):
+                for route in ([], [1]):
+                    with self.subTest(index=index, value=value, route=route):
+                        customers = self.customers[:]
+                        customers[index] = replace(customers[index], demand=value)
+                        with self.assertRaises(TypeError):
+                            compute_route_load_profile(route, customers, 10)
+
+    def test_invalid_demand_values_on_all_nodes_including_empty_route(self):
+        for index in range(len(self.customers)):
+            for value in (
+                -1, float("nan"), float("inf"), float("-inf"),
+                10 ** 400, -10 ** 400,
+            ):
+                for route in ([], [1]):
+                    with self.subTest(index=index, value=value, route=route):
+                        customers = self.customers[:]
+                        customers[index] = replace(customers[index], demand=value)
+                        with self.assertRaises(ValueError):
+                            compute_route_load_profile(route, customers, 10)
+
+    def test_empty_customers_and_nonzero_depot(self):
+        for customers in ([], (), iter(())):
+            with self.subTest(customers=customers):
+                with self.assertRaises(ValueError):
+                    compute_route_load_profile([], customers, 10)
+        for route in ([], [1]):
+            with self.subTest(route=route):
+                with self.assertRaises(ValueError):
+                    compute_route_load_profile(
+                        route,
+                        [replace(self.customers[0], demand=1)] + self.customers[1:],
+                        10,
+                    )
+
+    def test_invalid_index_types_values_and_nonadjacent_duplicates(self):
+        for index in (True, False, 1.0, "1", None, complex(1)):
+            with self.subTest(index=index):
+                with self.assertRaises(TypeError):
+                    compute_route_load_profile([index], self.customers, 10)
+        for route in ([0], [-1], [5], [100], [1, 1], [2, 1, 2]):
+            with self.subTest(route=route):
+                with self.assertRaises(ValueError):
+                    compute_route_load_profile(route, self.customers, 10)
+
+    def test_unrelated_fields_are_ignored(self):
+        for field in ("x", "y", "ready", "due", "service"):
+            for value in (
+                True, False, "invalid", None, complex(1), -1,
+                float("nan"), float("inf"), float("-inf"), 10 ** 400,
+            ):
+                with self.subTest(field=field, value=value):
+                    customers = [
+                        replace(customer, **{field: value})
+                        for customer in self.customers
+                    ]
+                    for route in ([], [1], [2, 1]):
+                        self.assertEqual(
+                            compute_route_load_profile(route, customers, 10),
+                            compute_route_load_profile(route, self.customers, 10),
+                        )
+
+    def test_finite_demands_with_nonfinite_sum_are_rejected(self):
+        for demand in (1e308, 10 ** 308):
+            with self.subTest(demand=demand):
+                customers = [
+                    self.customers[0],
+                    replace(self.customers[1], demand=demand),
+                    replace(self.customers[2], demand=demand),
+                ]
+                with self.assertRaises(ValueError):
+                    compute_route_load_profile([1, 2], customers, 1e308)
+
+    def test_representable_large_integer_capacity_boundaries_and_gaps(self):
+        offset = 2 ** 53
+        for capacity, demands, remaining, feasible in (
+            (offset + 2, [offset], 2.0, True),
+            (offset, [offset], 0.0, True),
+            (offset - 2, [offset], -2.0, False),
+            (offset + 4, [offset, 2], 2.0, True),
+            (offset, [offset, 2], -2.0, False),
+            (float(offset), [offset + 2], -2.0, False),
+            (offset - 2, [float(offset)], -2.0, False),
+        ):
+            with self.subTest(capacity=capacity, demands=demands):
+                customers = [self.customers[0]] + [
+                    replace(self.customers[1], demand=demand) for demand in demands
+                ]
+                result = compute_route_load_profile(
+                    range(1, len(customers)), customers, capacity,
+                )
+                self.assertEqual(result, {
+                    "cumulative_loads": [
+                        float(sum(demands[:index]))
+                        for index in range(1, len(demands) + 1)
+                    ],
+                    "total_load": float(sum(demands)),
+                    "remaining_capacity": remaining,
+                    "feasible": feasible,
+                })
+
+    def test_rounded_total_defines_remaining_capacity_and_feasibility(self):
+        for demand in (2 ** 53 + 1, 2 ** 53 + 3):
+            for capacity in (demand - 1, demand, demand + 1):
+                with self.subTest(demand=demand, capacity=capacity):
+                    result = compute_route_load_profile(
+                        [1],
+                        [self.customers[0],
+                         replace(self.customers[1], demand=demand)],
+                        capacity,
+                    )
+                    self.assertEqual(result["total_load"], float(demand))
+                    self.assertEqual(
+                        result["cumulative_loads"], [result["total_load"]],
+                    )
+                    self.assertEqual(
+                        result["remaining_capacity"],
+                        capacity - result["total_load"],
+                    )
+                    self.assertEqual(
+                        result["feasible"], result["total_load"] <= capacity,
+                    )
+                    if demand == capacity == 2 ** 53 + 3:
+                        self.assertEqual(result["total_load"], float(2 ** 53 + 4))
+                        self.assertEqual(result["remaining_capacity"], 0.0)
+                        self.assertIs(result["feasible"], False)
+
+
+class FindUnservedCustomersTests(unittest.TestCase):
+    def setUp(self):
+        self.customers = [
+            Customer(0, 0, 0, 0, 100),
+            *[Customer(index, 0, 1, 0, 100) for index in range(1, 7)],
+        ]
+
+    def test_unordered_partial_and_full_coverage_with_exact_types(self):
+        for routes, unserved, served in (
+            ([[6, 2], [], [4]], [1, 3, 5], 3),
+            ([[6, 2, 5], [4, 1, 3]], [], 6),
+        ):
+            with self.subTest(routes=routes):
+                result = find_unserved_customers(routes, self.customers)
+                self.assertEqual(result, {
+                    "unserved": unserved,
+                    "served_count": served,
+                    "unserved_count": len(unserved),
+                    "coverage_ratio": served / 6,
+                })
+                self.assertIs(type(result), dict)
+                self.assertIs(type(result["unserved"]), list)
+                for index in result["unserved"]:
+                    self.assertIs(type(index), int)
+                self.assertIs(type(result["served_count"]), int)
+                self.assertIs(type(result["unserved_count"]), int)
+                self.assertIs(type(result["coverage_ratio"]), float)
+
+    def test_no_routes_and_empty_subroutes(self):
+        for routes in ([], [[], [], []]):
+            with self.subTest(routes=routes):
+                self.assertEqual(find_unserved_customers(routes, self.customers), {
+                    "unserved": [1, 2, 3, 4, 5, 6],
+                    "served_count": 0,
+                    "unserved_count": 6,
+                    "coverage_ratio": 0.0,
+                })
+
+    def test_depot_only_and_single_customer(self):
+        for routes in ([], [[], []]):
+            with self.subTest(routes=routes):
+                result = find_unserved_customers(routes, self.customers[:1])
+                self.assertEqual(result, {
+                    "unserved": [], "served_count": 0,
+                    "unserved_count": 0, "coverage_ratio": 1.0,
+                })
+                self.assertIs(type(result["coverage_ratio"]), float)
+        with self.assertRaisesRegex(ValueError, "^Route index out of range$"):
+            find_unserved_customers([[1]], self.customers[:1])
+        for routes, unserved, served in (([], [1], 0), ([[1]], [], 1)):
+            with self.subTest(routes=routes):
+                self.assertEqual(
+                    find_unserved_customers(routes, self.customers[:2]),
+                    {
+                        "unserved": unserved, "served_count": served,
+                        "unserved_count": 1 - served,
+                        "coverage_ratio": float(served),
+                    },
+                )
+
+    def test_empty_customers_are_rejected(self):
+        for customers in ([], (), iter(()), (c for c in ())):
+            with self.subTest(customers=customers):
+                with self.assertRaisesRegex(ValueError, "^At least a depot is required$"):
+                    find_unserved_customers([], customers)
+
+    def test_invalid_index_types(self):
+        for index in (
+            True, False, 1.0, 1.5, float("nan"), float("inf"),
+            float("-inf"), "1", None, complex(1),
+        ):
+            with self.subTest(index=index):
+                with self.assertRaisesRegex(TypeError, "^Route indices must be integers$"):
+                    find_unserved_customers([[2], [], [index]], self.customers)
+
+    def test_out_of_range_indices(self):
+        for index in (0, -1, len(self.customers), 100, 10 ** 400, -10 ** 400):
+            with self.subTest(index=index):
+                with self.assertRaisesRegex(ValueError, "^Route index out of range$"):
+                    find_unserved_customers([[index]], self.customers)
+
+    def test_duplicates_within_and_across_routes(self):
+        for routes in (
+            [[1, 1]], [[2, 1, 2]], [[1], [1]], [[2], [], [1, 2]],
+        ):
+            with self.subTest(routes=routes):
+                with self.assertRaisesRegex(ValueError, "^Duplicate customer index$"):
+                    find_unserved_customers(routes, self.customers)
+
+    def test_list_tuple_and_one_shot_iterables(self):
+        routes = [[6, 2], [], [4]]
+        expected = find_unserved_customers(routes, self.customers)
+        for route_input, customer_input in (
+            (tuple(tuple(route) for route in routes), tuple(self.customers)),
+            ((iter(route) for route in routes), iter(self.customers)),
+            (iter((index for index in route) for route in routes),
+             (customer for customer in self.customers)),
+        ):
+            with self.subTest(route_input=route_input):
+                self.assertEqual(
+                    find_unserved_customers(route_input, customer_input), expected,
+                )
+
+        class CustomerIndex(int):
+            pass
+
+        self.assertEqual(
+            find_unserved_customers([[CustomerIndex(6), CustomerIndex(2)], [4]],
+                                    self.customers),
+            expected,
+        )
+
+    def test_inputs_unchanged_on_success_and_failure_and_results_independent(self):
+        original_customers = self.customers[:]
+        original_fields = [vars(customer).copy() for customer in self.customers]
+        for routes, error in (
+            ([[6, 2], [], [4]], None),
+            ([[1], [], [None]], TypeError),
+            ([[1], [], [0]], ValueError),
+            ([[1], [], [1]], ValueError),
+        ):
+            with self.subTest(routes=routes):
+                original_routes = routes[:]
+                original_contents = [route[:] for route in routes]
+                if error is None:
+                    first = find_unserved_customers(routes, self.customers)
+                    second = find_unserved_customers(routes, self.customers)
+                    self.assertIsNot(first["unserved"], second["unserved"])
+                    first["unserved"].clear()
+                    self.assertEqual(second["unserved"], [1, 3, 5])
+                    self.assertEqual(
+                        find_unserved_customers(routes, self.customers), second,
+                    )
+                else:
+                    with self.assertRaises(error):
+                        find_unserved_customers(routes, self.customers)
+                self.assertEqual(routes, original_contents)
+                for before, after in zip(original_routes, routes):
+                    self.assertIs(before, after)
+                self.assertEqual(self.customers, original_customers)
+                for before, after, fields in zip(
+                    original_customers, self.customers, original_fields,
+                ):
+                    self.assertIs(before, after)
+                    self.assertEqual(vars(after), fields)
+        first = find_unserved_customers([[1]], self.customers[:2])
+        second = find_unserved_customers([[1]], self.customers[:2])
+        self.assertIsNot(first["unserved"], second["unserved"])
+        first["unserved"].append(99)
+        self.assertEqual(second["unserved"], [])
+
+    def test_customer_attributes_are_not_read_or_validated(self):
+        for customers in (
+            [object() for _ in self.customers],
+            [
+                Customer(None, "bad", -1, float("inf"), float("nan"), complex(1))
+                for _ in self.customers
+            ],
+        ):
+            for routes in ([], [[6, 2], [], [4]]):
+                with self.subTest(customers=customers, routes=routes):
+                    self.assertEqual(
+                        find_unserved_customers(routes, customers),
+                        find_unserved_customers(routes, self.customers),
+                    )
 
 
 if __name__ == "__main__":

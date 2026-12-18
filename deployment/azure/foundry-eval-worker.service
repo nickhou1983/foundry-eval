@@ -1,0 +1,27 @@
+[Unit]
+Description=Foundry Dual-Track Evaluation HTTPS Gateway & Worker
+After=network-online.target time-sync.target foundry-eval-collector.service
+Requires=foundry-eval-collector.service
+
+[Service]
+Type=simple
+User=foundryeval
+Group=foundryeval
+WorkingDirectory=/opt/foundry-eval/repo
+EnvironmentFile=/etc/foundry-eval/server.env
+UMask=0077
+ExecStart=/opt/foundry-eval/venv/bin/python -m scripts.auto_evaluate \
+  --state /var/lib/foundry-eval/state \
+  worker \
+  --bind-host 0.0.0.0 \
+  --port 4318 \
+  --cert /etc/foundry-eval/gateway-cert.pem \
+  --key /etc/foundry-eval/gateway-key.pem \
+  --token-file /etc/foundry-eval/server.token
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

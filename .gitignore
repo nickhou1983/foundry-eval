@@ -4,3 +4,8 @@ __pycache__/
 .env
 results/
 captures/
+*.pem
+*.key
+*.token
+user_logs.txt
+

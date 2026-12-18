@@ -1,6 +1,7 @@
 """Receive controlled OTLP/JSON traces and link Copilot to Foundry."""
 
 import argparse
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -17,6 +18,8 @@ from scripts.trace_content import completeness, content_attributes, observabilit
 
 
 MAX_BODY = 4 * 1024 * 1024
+MAX_HOOK_BODY = 64 * 1024
+MIN_BEARER_TOKEN_LEN = 32
 SPAN_ATTRIBUTES = {
     "gen_ai.operation.name", "gen_ai.agent.id", "gen_ai.agent.name",
     "gen_ai.agent.version", "gen_ai.conversation.id", "gen_ai.provider.name",
@@ -209,15 +212,76 @@ def trace_record(agent_id, spans, trace_id, agent_name, policy=None, require_com
     }
 
 
-def make_handler(output, policy=None, on_trace=None, on_error=None):
+def make_handler(output, policy=None, on_trace=None, on_error=None, on_hook=None, bearer_token=None, on_status=None):
+    expected_token = None
+    if bearer_token is not None:
+        if (not isinstance(bearer_token, str)
+                or len(bearer_token) < MIN_BEARER_TOKEN_LEN
+                or any(ch.isspace() for ch in bearer_token)):
+            raise ValueError(
+                f"Bearer token must be at least {MIN_BEARER_TOKEN_LEN} non-whitespace characters"
+            )
+        expected_token = bearer_token.encode("utf-8")
     lock = Lock()
+    allowed_post_paths = {"/v1/traces", "/v1/metrics", "/v1/logs"} | ({"/v1/hooks"} if on_hook is not None else set())
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
 
+        def _send_json(self, status_code, body_bytes, extra_headers=()):
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            for header_name, header_value in extra_headers:
+                self.send_header(header_name, header_value)
+            self.send_header("Content-Length", str(len(body_bytes)))
+            self.end_headers()
+            self.wfile.write(body_bytes)
+
+        def _authorized(self):
+            if expected_token is None:
+                return True
+            header = self.headers.get("Authorization", "")
+            if header.startswith("Bearer "):
+                candidate = header[7:].encode("utf-8")
+                if hmac.compare_digest(candidate, expected_token):
+                    return True
+            if on_error is not None:
+                on_error("Unauthorized")
+            self._send_json(
+                401, b'{"error":"unauthorized"}',
+                extra_headers=(("WWW-Authenticate", "Bearer"),),
+            )
+            return False
+
+        def do_GET(self):
+            if self.path == "/healthz":
+                self._send_json(200, b'{"status":"ok"}')
+                return
+            if self.path == "/v1/status" and on_status is not None:
+                if not self._authorized():
+                    return
+                try:
+                    status_doc = dict(on_status())
+                    caller_ip = (
+                        self.headers.get("X-Envoy-External-Address", "").strip()
+                        or self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+                        or (self.client_address[0] if self.client_address else "")
+                    )
+                    if caller_ip and "caller_ip" not in status_doc:
+                        status_doc["caller_ip"] = caller_ip
+                    payload_bytes = json.dumps(status_doc, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                except OSError:
+                    self.send_error(500, "Unable to read status")
+                    return
+                self._send_json(200, payload_bytes)
+                return
+            self.send_error(404, "Not found")
+
         def do_POST(self):
-            if self.path not in ("/v1/traces", "/v1/metrics"):
+            if not self._authorized():
+                return
+            if self.path not in allowed_post_paths:
                 self.send_error(404, "Unsupported OTLP signal")
                 return
             if self.headers.get_content_type() != "application/json":
@@ -226,25 +290,35 @@ def make_handler(output, policy=None, on_trace=None, on_error=None):
             if self.headers.get("Content-Encoding", "identity") != "identity":
                 self.send_error(415, "Compressed OTLP is not supported")
                 return
+            max_bytes = MAX_HOOK_BODY if self.path == "/v1/hooks" else MAX_BODY
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= MAX_BODY:
-                    self.send_error(413, "Expected a body of at most 4 MiB")
+                if not 0 < length <= max_bytes:
+                    self.send_error(413, f"Expected a body of at most {max_bytes} bytes")
                     return
                 body = self.rfile.read(length)
                 payload = json.loads(body)
                 if self.path == "/v1/traces":
-                    clean = sanitize_otlp(payload, policy)
+                    active_policy = policy() if callable(policy) else policy
+                    clean = sanitize_otlp(payload, active_policy)
                     destination = Path(output)
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     with lock:
                         descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                         with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
-                            if policy is not None:
+                            if active_policy is not None:
                                 os.fchmod(stream.fileno(), 0o600)
                             stream.write(json.dumps(clean, allow_nan=False) + "\n")
                     if on_trace is not None:
                         on_trace(clean)
+                elif self.path == "/v1/hooks":
+                    if (not isinstance(payload, dict)
+                            or not isinstance(payload.get("event"), str)
+                            or not isinstance(payload.get("payload"), dict)
+                            or (payload.get("traceparent") is not None
+                                and not isinstance(payload.get("traceparent"), str))):
+                        raise ValueError("Invalid hook envelope")
+                    on_hook(payload["event"], payload["payload"], payload.get("traceparent"))
                 # Metrics are acknowledged but not retained by this trace-only bridge.
             except (ValueError, KeyError, TypeError, AttributeError) as error:
                 if on_error is not None:
@@ -256,12 +330,7 @@ def make_handler(output, policy=None, on_trace=None, on_error=None):
                     on_error("PersistenceError")
                 self.send_error(500, "Unable to persist trace")
                 return
-            response = b"{}"
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(response)))
-            self.end_headers()
-            self.wfile.write(response)
+            self._send_json(200, b"{}")
 
     return Handler
 

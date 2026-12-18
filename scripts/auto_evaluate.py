@@ -19,8 +19,8 @@ from uuid import UUID
 from scripts.evaluate import ROOT, equal_json, fetch_results, get_cloud_client
 from scripts.evaluate_trace import evaluation_payload, verify_ingestion
 from scripts.external_agent import (
-    attribute_values, ensure_registration, flatten, hex_id, load_trace, make_handler,
-    require_connection, upload,
+    MIN_BEARER_TOKEN_LEN, attribute_values, ensure_registration, flatten, hex_id, load_trace,
+    make_handler, require_connection, upload,
 )
 from scripts.trace_content import completeness, invocation_sample, read_policy
 
@@ -124,7 +124,28 @@ def authorized(config):
         raise AutomationError("Collector transport configuration missing")
     if config.get("evaluation_mode", "trace") not in ("trace", "jsonl_dual_track"):
         raise AutomationError("Unknown evaluation mode")
+    if not isinstance(config.get("allow_authenticated_sessions", False), bool):
+        raise AutomationError("Invalid allow_authenticated_sessions setting")
     return config
+
+
+def _is_loopback_host(host):
+    return host in ("127.0.0.1", "::1", "localhost")
+
+
+def load_bearer_token(token_file=None, env_name="FOUNDRY_EVAL_SERVER_TOKEN"):
+    raw = None
+    if token_file is not None:
+        raw = Path(token_file).read_text(encoding="utf-8").strip()
+    elif os.environ.get(env_name):
+        raw = os.environ[env_name].strip()
+    if raw is None:
+        return None
+    if len(raw) < MIN_BEARER_TOKEN_LEN or any(ch.isspace() for ch in raw):
+        raise AutomationError(
+            f"Bearer token must be at least {MIN_BEARER_TOKEN_LEN} non-whitespace characters"
+        )
+    return raw
 
 
 def evaluation_mode(config):
@@ -191,6 +212,29 @@ def trace_context(value):
     return hex_id(trace_id, 32, "traceId"), hex_id(span_id, 16, "spanId")
 
 
+def sanitize_hook_metadata(event, payload, traceparent=None):
+    if event not in EVENTS:
+        raise AutomationError("Unsupported hook event")
+    if not isinstance(payload, dict):
+        raise AutomationError("Invalid lifecycle event metadata")
+    clean = {key: payload[key] for key in EVENT_FIELDS if key in payload}
+    if (not isinstance(clean.get("sessionId"), str)
+            or type(clean.get("timestamp")) is not int
+            or any(not isinstance(value, str) or len(value) > 1024
+                   for key, value in clean.items() if key != "timestamp")):
+        raise AutomationError("Invalid lifecycle event metadata")
+    try:
+        if str(UUID(clean["sessionId"])) != clean["sessionId"]:
+            raise AutomationError("sessionId must be a canonical UUID")
+    except ValueError as error:
+        raise AutomationError("sessionId must be a canonical UUID") from error
+    # Never retain arbitrary environment values, prompts, responses or transcript paths.
+    if traceparent:
+        trace_context(traceparent)
+        clean["traceparent"] = traceparent
+    return clean
+
+
 def enqueue(state, event, payload, traceparent=None):
     if event not in EVENTS:
         raise AutomationError("Unsupported hook event")
@@ -198,18 +242,10 @@ def enqueue(state, event, payload, traceparent=None):
     if not config_path.exists():
         return
     config = configuration(state)
-    clean = {key: payload[key] for key in EVENT_FIELDS if key in payload}
-    if (not isinstance(clean.get("sessionId"), str)
-            or type(clean.get("timestamp")) is not int
-            or any(not isinstance(value, str) or len(value) > 1024
-                   for key, value in clean.items() if key != "timestamp")):
-        raise AutomationError("Invalid lifecycle event metadata")
-    if clean["sessionId"] not in config["sessions"]:
+    clean = sanitize_hook_metadata(event, payload, traceparent)
+    if (not config.get("allow_authenticated_sessions", False)
+            and clean["sessionId"] not in config["sessions"]):
         return
-    # Never retain arbitrary environment values, prompts, responses or transcript paths.
-    if traceparent:
-        trace_context(traceparent)
-        clean["traceparent"] = traceparent
     event_id = digest({"event": event, **clean})
     now = time.time()
     with database(state) as connection:
@@ -220,16 +256,24 @@ def enqueue(state, event, payload, traceparent=None):
         if event in ("agentStop", "subagentStop"):
             target_child = child_agent_name(config)
             reported_agent = clean.get("agentType") or clean.get("agentName")
-            ignored = (
+            subagent_internal_stop = (
+                event == "agentStop" and bool(clean.get("agentId")) and clean.get("agentId") == clean["sessionId"]
+            )
+            non_target_subagent = (
                 event == "subagentStop"
                 and reported_agent != target_child
                 and clean.get("agentName") != target_child
+            )
+            ignored = subagent_internal_stop or non_target_subagent
+            ignore_reason = (
+                "subagent_internal_stop" if subagent_internal_stop
+                else ("non_target_agent" if non_target_subagent else None)
             )
             connection.execute(
                 "INSERT OR IGNORE INTO tasks(id,event_id,session_id,status,created,updated,reason) "
                 "VALUES (?,?,?,?,?,?,?)",
                 (event_id, event_id, clean["sessionId"], "ignored" if ignored else "waiting_trace",
-                 now, now, "non_target_agent" if ignored else None),
+                 now, now, ignore_reason),
             )
         elif event in ("sessionEnd", "errorOccurred"):
             connection.execute(
@@ -467,15 +511,135 @@ def configure(args):
         **{key: main[key] for key in ("endpoint", "model", "application_insights_resource_id")},
         "main_eval_id": main["eval_id"], "child_eval_id": args.child_eval_id,
         "policy_file": str(args.policy_file.resolve()), "policy_sha256": policy.sha256,
-        "sessions": sorted(set(args.session_id)),
+        "sessions": sorted(set(args.session_id or [])),
         "allow_content": args.allow_content, "allow_upload_content": args.allow_upload_content,
         "allow_evaluate": args.allow_evaluate,
     }
-    if not config["sessions"] or any(str(UUID(session)) != session for session in config["sessions"]):
-        raise AutomationError("Authorize explicit CLI session UUIDs, then launch copilot --session-id <UUID>")
+    if args.allow_authenticated_sessions:
+        config["allow_authenticated_sessions"] = True
+    if any(str(UUID(session)) != session for session in config["sessions"]):
+        raise AutomationError("Session IDs must be canonical UUIDs")
+    if not config["sessions"] and not config.get("allow_authenticated_sessions", False):
+        raise AutomationError(
+            "Authorize explicit CLI session UUIDs or pass --allow-authenticated-sessions for a token-gated server"
+        )
     config["version"] = digest(config)
     save(args.state / "config.json", config)
     print("Local configuration saved. No Azure request made; use configure-child for a new dataset eval group.")
+
+
+def configure_server_access(state, allow_authenticated_sessions):
+    with worker_lock(state):
+        config = authorized(configuration(state))
+        if not allow_authenticated_sessions and not config.get("sessions"):
+            raise AutomationError("Cannot disable allow_authenticated_sessions when sessions list is empty")
+        config["allow_authenticated_sessions"] = bool(allow_authenticated_sessions)
+        config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+        save(state / "config.json", config)
+    print(f"Server session access updated (allow_authenticated_sessions={bool(allow_authenticated_sessions)}).")
+
+
+def refresh_policies(state):
+    config = configuration(state)
+    if config["version"] != digest({key: value for key, value in config.items() if key != "version"}):
+        raise AutomationError("Configuration changed without explicit reconfiguration")
+    if not all(config.get(key) is True for key in ("allow_content", "allow_upload_content", "allow_evaluate")):
+        raise AutomationError(
+            "Content capture, content upload and billable evaluation must all be enabled and authorized"
+        )
+    main_pol = read_policy(config["policy_file"])
+    config["policy_sha256"] = main_pol.sha256
+    if config.get("child_policy_file"):
+        child_pol = read_policy(config["child_policy_file"])
+        config["child_policy_sha256"] = child_pol.sha256
+    config["version"] = digest({key: value for key, value in config.items() if key != "version"})
+    save(state / "config.json", config)
+    print(
+        f"Policies refreshed (main_sha256={config['policy_sha256'][:12]}, "
+        f"child_sha256={(config.get('child_policy_sha256') or 'none')[:12]})."
+    )
+
+
+def _remote_ssl_context(settings):
+    ca_file = (settings.get("ca_file") or "").strip()
+    context = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+def configure_remote_client(args):
+    remote_url = args.remote_url.strip().rstrip("/")
+    if not remote_url.startswith("https://"):
+        raise AutomationError("Remote evaluation endpoint must use https://")
+    ca_value = ""
+    if getattr(args, "ca", None) is not None:
+        ca_path = args.ca.resolve()
+        if not ca_path.is_file():
+            raise AutomationError("CA certificate file does not exist")
+        ssl.create_default_context(cafile=str(ca_path))
+        ca_value = str(ca_path)
+    else:
+        ssl.create_default_context()
+    token_path = args.token_file.resolve()
+    if not token_path.is_file():
+        raise AutomationError("Token file does not exist")
+    load_bearer_token(token_path)
+    record = {
+        "remote_url": remote_url,
+        "ca_file": ca_value,
+        "token_file": str(token_path),
+    }
+    save(args.state / "remote-client.json", record)
+    print(f"Remote client configuration saved -> {args.state / 'remote-client.json'}")
+
+
+def remote_client_settings(state):
+    env_url = os.environ.get("FOUNDRY_EVAL_REMOTE_URL", "").strip()
+    client_file = state / "remote-client.json"
+    if not env_url and not client_file.exists():
+        return None
+    stored = json.loads(client_file.read_text(encoding="utf-8")) if client_file.exists() else {}
+    remote_url = (env_url or stored.get("remote_url", "")).strip().rstrip("/")
+    if not remote_url.startswith("https://"):
+        raise AutomationError("Remote evaluation endpoint must use https://")
+    ca_file = (
+        os.environ.get("FOUNDRY_EVAL_CA_FILE")
+        or os.environ.get("OTEL_EXPORTER_OTLP_CERTIFICATE")
+        or stored.get("ca_file")
+        or ""
+    ).strip()
+    if ca_file and not Path(ca_file).is_file():
+        raise AutomationError("Remote client requires a valid CA certificate path")
+    token_file = os.environ.get("FOUNDRY_EVAL_TOKEN_FILE") or stored.get("token_file")
+    token = load_bearer_token(
+        token_file=token_file if token_file and not os.environ.get("FOUNDRY_EVAL_BEARER_TOKEN") else None,
+        env_name="FOUNDRY_EVAL_BEARER_TOKEN",
+    )
+    if token is None:
+        raise AutomationError("Remote client requires FOUNDRY_EVAL_BEARER_TOKEN or token_file")
+    return {"remote_url": remote_url, "ca_file": ca_file, "bearer_token": token}
+
+
+def forward_remote_hook(settings, event, payload, traceparent=None, timeout=5):
+    from urllib.request import Request, urlopen
+
+    clean = sanitize_hook_metadata(event, payload, traceparent)
+    envelope = {"event": event, "payload": clean}
+    if "traceparent" in clean:
+        envelope["traceparent"] = clean.pop("traceparent")
+    body = json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    context = _remote_ssl_context(settings)
+    request = Request(
+        settings["remote_url"] + "/v1/hooks",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {settings['bearer_token']}",
+        },
+    )
+    with urlopen(request, context=context, timeout=timeout) as response:
+        if response.status != 200:
+            raise AutomationError(f"Remote hook receiver returned HTTP {response.status}")
 
 
 def expire_stale_waiting_tasks(state, now=None):
@@ -818,6 +982,48 @@ def result_verdict(report, task, invocation_count, mode="trace"):
     return "passed" if all(applicable) else "not_passed"
 
 
+def _subagent_yield_upload_state(entries, config, root_span_id):
+    indexed = {entry[0]["spanId"]: entry for entry in entries}
+    if root_span_id not in indexed:
+        return "waiting"
+    top_invocations = [
+        span["spanId"] for span, _, _ in entries
+        if not span.get("parentSpanId")
+        and attribute_values(span["attributes"]).get("gen_ai.operation.name") == "invoke_agent"
+    ]
+    if top_invocations != [root_span_id]:
+        return "not_yield"
+    task_tool_spans = []
+    nested_invocations = []
+    for span, _, _ in entries:
+        if span["spanId"] == root_span_id:
+            continue
+        parent_id = span.get("parentSpanId")
+        if not parent_id or parent_id not in indexed:
+            return "waiting"
+        if not _is_descendant_span(span, root_span_id, indexed):
+            return "waiting"
+        meta = attribute_values(span["attributes"])
+        if parent_id == root_span_id and meta.get("gen_ai.operation.name") == "execute_tool":
+            if meta.get("gen_ai.tool.name") == "task":
+                task_tool_spans.append(span)
+        elif meta.get("gen_ai.operation.name") == "invoke_agent":
+            nested_invocations.append((span, meta))
+    if not task_tool_spans:
+        return "not_yield"
+    if len(nested_invocations) < len(task_tool_spans):
+        return "waiting"
+    policies_by_agent = target_policies_by_agent(config)
+    for child_span, child_meta in nested_invocations:
+        if int(child_span.get("endTimeUnixNano") or 0) <= 0:
+            return "waiting"
+        span_agent = child_meta.get("gen_ai.agent.name") or _parent_task_agent_type(child_span, indexed)
+        if span_agent in policies_by_agent:
+            if not completeness(entries, policies_by_agent[span_agent], child_span["spanId"])["complete"]:
+                return "waiting"
+    return "ready_yield"
+
+
 def process_task(state, task, config):
     authorized(config)
     now = time.time()
@@ -852,6 +1058,23 @@ def process_task(state, task, config):
                 save(directory / "config.json", config)
                 update(state, task["id"], "ready", invocation_key=key, **selected)
                 return
+            if (selected["route"] == "main"
+                    and report["missing"] == ["root_final_assistant_response_missing"]):
+                yield_state = _subagent_yield_upload_state(entries, config, selected["span_id"])
+                if yield_state == "ready_yield":
+                    key = digest([config["endpoint"], config["version"], *selected.values(), "yield_upload"])
+                    with database(state) as connection:
+                        old = connection.execute(
+                            "SELECT id FROM tasks WHERE invocation_key=?", (key,),
+                        ).fetchone()
+                    if old and old["id"] != task["id"]:
+                        update(state, task["id"], "ignored", "duplicate_invocation")
+                        return
+                    directory = snapshot(state, task, entries)
+                    save(directory / "evidence.json", {**report, "subagent_yield_turn": True})
+                    save(directory / "config.json", config)
+                    update(state, task["id"], "ready_yield_upload", invocation_key=key, **selected)
+                    return
         if now - task["created"] >= 600:
             reason = "trace_or_native_context_not_received" if not selected else ",".join(report["missing"])
             update(state, task["id"], "unscorable", reason)
@@ -866,14 +1089,45 @@ def process_task(state, task, config):
     policies_by_agent = target_policies_by_agent(config)
     record_path = directory / "run.json"
     mode = evaluation_mode(config)
+    if task["status"] == "ready_yield_upload":
+        _, entries = load_trace(directory / "trace.jsonl", task["trace_id"], policies, require_agent_id=False)
+        indexed = {entry[0]["spanId"]: entry for entry in entries}
+        for span, _, _ in entries:
+            if not span.get("parentSpanId"):
+                continue
+            metadata = attribute_values(span["attributes"])
+            if metadata.get("gen_ai.operation.name") == "invoke_agent":
+                span_agent = metadata.get("gen_ai.agent.name") or _parent_task_agent_type(span, indexed)
+                if span_agent in policies_by_agent:
+                    nested_report = completeness(entries, policies_by_agent[span_agent], span["spanId"])
+                    if not nested_report["complete"]:
+                        raise UnscorableError("Nested invocation content is incomplete; main trace not uploaded")
+        credential, project = get_cloud_client()
+        with credential, project:
+            require_connection(project, config["application_insights_resource_id"])
+        update(state, task["id"], "uploading")
+        upload(SimpleNamespace(
+            allow_upload=True, allow_upload_content=True, trace_only=True,
+            input=directory / "trace.jsonl", trace_id=task["trace_id"],
+            agent_name=main_agent_name(config), policies=policies,
+            require_complete=False, invocation_scope=True,
+            application_insights_resource_id=config["application_insights_resource_id"],
+            output=directory / "upload.json", write_record=save,
+            collector=config.get("collector") if config.get("upload_transport") == "collector" else None,
+        ), policy)
+        update(state, task["id"], "ignored", "subagent_yield_uploaded")
+        return
     if task["status"] == "ready":
         if task["route"] == "main":
             # Validate the frozen snapshot before any upload, including its whole tree.
             _, entries = load_trace(directory / "trace.jsonl", task["trace_id"], policies, require_agent_id=False)
+            indexed = {entry[0]["spanId"]: entry for entry in entries}
             for span, _, _ in entries:
                 metadata = attribute_values(span["attributes"])
                 if metadata.get("gen_ai.operation.name") == "invoke_agent":
-                    span_agent = metadata.get("gen_ai.agent.name")
+                    span_agent = metadata.get("gen_ai.agent.name") or (
+                        _parent_task_agent_type(span, indexed) if span.get("parentSpanId") else None
+                    )
                     if span_agent in policies_by_agent:
                         report = completeness(entries, policies_by_agent[span_agent], span["spanId"])
                         if not report["complete"]:
@@ -1070,7 +1324,31 @@ def worker_lock(state):
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
+def _authorized_with_sync_retry(state):
+    try:
+        return authorized(configuration(state))
+    except AutomationError as error:
+        if "Policy changed" not in str(error) and "Child policy changed" not in str(error):
+            raise
+        time.sleep(0.25)
+        return authorized(configuration(state))
+
+
 def worker(args):
+    bind_host = getattr(args, "bind_host", "127.0.0.1")
+    behind_tls_proxy = bool(getattr(args, "behind_tls_proxy", False))
+    token_file = getattr(args, "token_file", None)
+    bearer_token = load_bearer_token(token_file)
+    if behind_tls_proxy and bearer_token is None:
+        raise AutomationError(
+            "Running worker with --behind-tls-proxy requires --token-file or FOUNDRY_EVAL_SERVER_TOKEN"
+        )
+    if not _is_loopback_host(bind_host) and bearer_token is None:
+        raise AutomationError(
+            "Binding worker to a non-loopback address requires --token-file or FOUNDRY_EVAL_SERVER_TOKEN"
+        )
+    if not behind_tls_proxy and (getattr(args, "cert", None) is None or getattr(args, "key", None) is None):
+        raise AutomationError("--cert and --key are required unless --behind-tls-proxy is specified")
     config = authorized(configuration(args.state))
     from azure.core.exceptions import AzureError, ServiceRequestError, ServiceResponseError
     from openai import APIError, APIConnectionError
@@ -1079,10 +1357,12 @@ def worker(args):
         from scripts.collector import check
 
         check(config["collector"])
-    policies = all_policies(config)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(args.cert, args.key)
+    all_policies(config)
+    context = None
+    if not behind_tls_proxy:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(args.cert, args.key)
     with worker_lock(args.state):
         with database(args.state) as connection:
             connection.execute(
@@ -1090,18 +1370,28 @@ def worker(args):
                 "WHERE status IN ('uploading','submitting')",
             )
         handler = make_handler(
-            args.state / "capture.jsonl", policies,
+            args.state / "capture.jsonl",
+            policy=lambda: all_policies(_authorized_with_sync_retry(args.state)),
             on_trace=lambda payload: ingest(args.state, payload),
             on_error=lambda code: diagnostic(args.state, "capture_rejected:" + code),
+            on_hook=lambda event, payload, traceparent: enqueue(args.state, event, payload, traceparent),
+            bearer_token=bearer_token,
+            on_status=lambda: status_summary(args.state),
         )
-        with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
-            server.socket = context.wrap_socket(server.socket, server_side=True)
+        with ThreadingHTTPServer((bind_host, args.port), handler) as server:
+            if context is not None:
+                server.socket = context.wrap_socket(server.socket, server_side=True)
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            print(f"Authorized collector/worker ready: https://127.0.0.1:{server.server_port}", flush=True)
+            scheme_note = (
+                f"http://{bind_host}:{server.server_port} (behind TLS ingress)"
+                if behind_tls_proxy
+                else f"https://{bind_host}:{server.server_port}"
+            )
+            print(f"Authorized collector/worker ready: {scheme_note}", flush=True)
             try:
                 while True:
-                    config = authorized(configuration(args.state))
+                    config = _authorized_with_sync_retry(args.state)
                     tick(
                         args.state, config, cloud_errors=(AzureError, APIError),
                         transient_errors=(ServiceRequestError, ServiceResponseError, APIConnectionError),
@@ -1200,7 +1490,7 @@ def reconcile(state, task_id):
     update(state, task_id, "submitted", next_at=0)
 
 
-def status(state):
+def status_summary(state):
     with database(state) as connection:
         tasks = [dict(row) for row in connection.execute(
             "SELECT id,session_id,status,route,trace_id,span_id,verdict,reason,attempts FROM tasks ORDER BY created",
@@ -1215,22 +1505,88 @@ def status(state):
                 "ORDER BY received DESC LIMIT 100",
             )
         ]
-    print(json.dumps({"tasks": tasks, "diagnostics": diagnostics, "lifecycle": lifecycle}, indent=2))
+    for item in tasks:
+        run_path = state / "tasks" / item["id"] / "run.json"
+        if run_path.is_file():
+            try:
+                run_meta = json.loads(run_path.read_text(encoding="utf-8"))
+                if isinstance(run_meta.get("eval_id"), str):
+                    item["eval_id"] = run_meta["eval_id"]
+                if isinstance(run_meta.get("run_id"), str):
+                    item["run_id"] = run_meta["run_id"]
+            except (OSError, ValueError):
+                pass
+    return {"tasks": tasks, "diagnostics": diagnostics, "lifecycle": lifecycle}
+
+
+def status(state, remote_client=False):
+    if remote_client:
+        from urllib.request import Request, urlopen
+
+        settings = remote_client_settings(state)
+        if settings is None:
+            raise AutomationError("Remote client is not configured; run configure-remote-client first")
+        context = _remote_ssl_context(settings)
+        request = Request(
+            settings["remote_url"] + "/v1/status",
+            headers={"Authorization": f"Bearer {settings['bearer_token']}"},
+        )
+        with urlopen(request, context=context, timeout=10) as response:
+            if response.status != 200:
+                raise AutomationError(f"Remote status check returned HTTP {response.status}")
+            payload = json.loads(response.read(4 * 1024 * 1024))
+        print(json.dumps(payload, indent=2))
+        return
+    print(json.dumps(status_summary(state), indent=2))
 
 
 def doctor(args):
-    config = configuration(args.state)
-    authorized(config)
+    from urllib.request import Request, urlopen
+
     hooks = json.loads((ROOT / ".github/hooks/agent-eval.json").read_text(encoding="utf-8"))
     if not {"agentStop", "subagentStop"} <= hooks["hooks"].keys():
         raise AutomationError("Completion hooks missing")
-    context = ssl.create_default_context(cafile=str(args.ca))
-    from urllib.request import Request, urlopen
+    if getattr(args, "remote_client", False):
+        settings = remote_client_settings(args.state)
+        if settings is None:
+            raise AutomationError("Remote client is not configured; run configure-remote-client first")
+        context = _remote_ssl_context(settings)
+        with urlopen(Request(settings["remote_url"] + "/healthz"), context=context, timeout=10) as health:
+            if health.status != 200:
+                raise AutomationError("Remote server /healthz check failed")
+        probe = Request(
+            settings["remote_url"] + "/v1/metrics",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {settings['bearer_token']}",
+            },
+        )
+        with urlopen(probe, context=context, timeout=10) as response:
+            if response.status != 200:
+                raise AutomationError("Remote server authenticated OTLP check failed")
+        print(f"Remote client verified against {settings['remote_url']} (/healthz + Bearer OTLP ready).")
+        return
+    config = configuration(args.state)
+    authorized(config)
+    scheme = getattr(args, "scheme", "https")
+    context = None
+    if scheme == "https":
+        context = ssl.create_default_context(cafile=str(args.ca))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+    headers = {"Content-Type": "application/json"}
+    bearer_token = load_bearer_token(getattr(args, "token_file", None))
+    if bearer_token is not None:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    target_host = getattr(args, "host", "127.0.0.1")
     request = Request(
-        f"https://127.0.0.1:{args.port}/v1/metrics", data=b"{}",
-        headers={"Content-Type": "application/json"},
+        f"{scheme}://{target_host}:{args.port}/v1/metrics", data=b"{}",
+        headers=headers,
     )
-    with urlopen(request, context=context, timeout=5) as response:
+    open_kwargs = {"timeout": 5}
+    if context is not None:
+        open_kwargs["context"] = context
+    with urlopen(request, **open_kwargs) as response:
         if response.status != 200:
             raise AutomationError("Collector is not ready")
     if config.get("upload_transport") == "collector":
@@ -1242,13 +1598,16 @@ def doctor(args):
 
 
 def main(argv=None):
+    from urllib.error import URLError
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, default=STATE)
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser("configure")
     setup.add_argument("--main-config", type=Path, default=ROOT / "results/trace-evaluation-config.json")
     setup.add_argument("--policy-file", type=Path, default=ROOT / ".github/agents/unit-test-generator.agent.md")
-    setup.add_argument("--session-id", action="append", required=True)
+    setup.add_argument("--session-id", action="append", default=[])
+    setup.add_argument("--allow-authenticated-sessions", action="store_true")
     setup.add_argument("--child-eval-id")
     for flag in ("allow-content", "allow-upload-content"):
         setup.add_argument(
@@ -1259,6 +1618,15 @@ def main(argv=None):
         "--allow-evaluate", action=argparse.BooleanOptionalAction, default=True,
         help="Billable evaluations are enabled by default; use --no-allow-evaluate to disable",
     )
+    server_access = commands.add_parser("configure-server-access")
+    server_access.add_argument(
+        "--allow-authenticated-sessions", action=argparse.BooleanOptionalAction, required=True,
+    )
+    commands.add_parser("refresh-policies")
+    remote_cli = commands.add_parser("configure-remote-client")
+    remote_cli.add_argument("--remote-url", required=True)
+    remote_cli.add_argument("--ca", type=Path, help="Optional custom CA bundle; omit for publicly trusted HTTPS")
+    remote_cli.add_argument("--token-file", type=Path, required=True)
     child = commands.add_parser("configure-child")
     child.add_argument("--allow-write", action="store_true")
     child.add_argument("--adopt-id", help="Validate and adopt a known group after uncertain creation")
@@ -1284,13 +1652,21 @@ def main(argv=None):
     hook = commands.add_parser("hook")
     hook.add_argument("event", choices=EVENTS)
     work = commands.add_parser("worker")
-    work.add_argument("--cert", type=Path, required=True)
-    work.add_argument("--key", type=Path, required=True)
+    work.add_argument("--cert", type=Path)
+    work.add_argument("--key", type=Path)
+    work.add_argument("--behind-tls-proxy", action="store_true")
+    work.add_argument("--bind-host", default="127.0.0.1")
     work.add_argument("--port", type=int, default=4318)
+    work.add_argument("--token-file", type=Path)
     check = commands.add_parser("doctor")
-    check.add_argument("--ca", type=Path, required=True)
+    check.add_argument("--ca", type=Path)
+    check.add_argument("--scheme", choices=("https", "http"), default="https")
+    check.add_argument("--host", default="127.0.0.1")
     check.add_argument("--port", type=int, default=4318)
-    commands.add_parser("status")
+    check.add_argument("--token-file", type=Path)
+    check.add_argument("--remote-client", action="store_true")
+    status_cmd = commands.add_parser("status")
+    status_cmd.add_argument("--remote-client", action="store_true")
     retry_cmd = commands.add_parser("retry")
     retry_cmd.add_argument("task_id")
     retry_cmd.add_argument("--allow-unscorable", action="store_true")
@@ -1300,6 +1676,12 @@ def main(argv=None):
     args.state = args.state.resolve()
     if args.command == "configure":
         configure(args)
+    elif args.command == "configure-server-access":
+        configure_server_access(args.state, args.allow_authenticated_sessions)
+    elif args.command == "refresh-policies":
+        refresh_policies(args.state)
+    elif args.command == "configure-remote-client":
+        configure_remote_client(args)
     elif args.command == "configure-collector":
         configure_collector(args)
     elif args.command in (
@@ -1325,20 +1707,35 @@ def main(argv=None):
         except (AzureError, APIError) as error:
             raise RuntimeError(type(error).__name__) from None
     elif args.command == "hook":
-        if not (args.state / "config.json").exists():
+        remote = remote_client_settings(args.state)
+        if remote is None and not (args.state / "config.json").exists():
             return 0
         raw = sys.stdin.read(10 * 1024 * 1024 + 1)
         if len(raw.encode("utf-8")) > 10 * 1024 * 1024:
-            diagnostic(args.state, "hook_payload_too_large")
+            if (args.state / "config.json").exists():
+                diagnostic(args.state, "hook_payload_too_large")
             raise AutomationError("Hook payload exceeds 10 MiB; not retained")
-        enqueue(args.state, args.event, json.loads(raw), os.environ.get("COPILOT_TRACEPARENT"))
+        payload = json.loads(raw)
+        traceparent = os.environ.get("COPILOT_TRACEPARENT")
+        if remote is not None:
+            try:
+                forward_remote_hook(remote, args.event, payload, traceparent)
+            except (URLError, OSError, TimeoutError) as error:
+                print(
+                    f"auto-eval remote hook warning: {type(error).__name__} (CLI not blocked)",
+                    file=sys.stderr,
+                )
+        else:
+            enqueue(args.state, args.event, payload, traceparent)
         print("{}")
     elif args.command == "worker":
         worker(args)
     elif args.command == "doctor":
+        if not args.remote_client and args.scheme == "https" and args.ca is None:
+            raise AutomationError("Local HTTPS doctor requires --ca <ca.pem> (or pass --remote-client)")
         doctor(args)
     elif args.command == "status":
-        status(args.state)
+        status(args.state, remote_client=args.remote_client)
     elif args.command == "retry":
         retry(args.state, args.task_id, allow_unscorable=args.allow_unscorable)
     return 0

@@ -81,6 +81,37 @@ def summarize_solution(routes, customers, capacity):
     }
 
 
+def find_unserved_customers(routes, customers):
+    """Return sorted unserved indices, counts, and coverage without mutation.
+
+    Only customer count matters. Reject noninteger/bool indices with TypeError,
+    and empty customers, out-of-range indices, or duplicates with ValueError.
+    """
+    customers = tuple(customers)
+    if not customers:
+        raise ValueError("At least a depot is required")
+
+    seen = set()
+    for route in routes:
+        for index in route:
+            if isinstance(index, bool) or not isinstance(index, int):
+                raise TypeError("Route indices must be integers")
+            if index <= 0 or index >= len(customers):
+                raise ValueError("Route index out of range")
+            if index in seen:
+                raise ValueError("Duplicate customer index")
+            seen.add(index)
+
+    n = len(customers) - 1
+    unserved = [index for index in range(1, len(customers)) if index not in seen]
+    return {
+        "unserved": unserved,
+        "served_count": len(seen),
+        "unserved_count": len(unserved),
+        "coverage_ratio": len(seen) / n if n else 1.0,
+    }
+
+
 def inspect_route_timing(route, customers):
     """Inspect service-start windows and depot return without changing inputs.
 
@@ -235,6 +266,136 @@ def compute_route_slack(route, customers):
         "depot_slack": depot_slack,
         "min_slack": min_slack,
         "feasible": min_slack >= 0,
+    }
+
+
+def compute_route_distance_breakdown(route, customers):
+    """Return ordered leg distances and outbound, return, and total distances.
+
+    Validate every customer's coordinates, including unvisited customers, but
+    ignore all other fields. Invalid types raise TypeError; invalid values,
+    indices, duplicates, and nonfinite calculations raise ValueError.
+    """
+    customers = tuple(customers)
+    route = tuple(route)
+    if not customers:
+        raise ValueError("At least a depot is required")
+
+    def finite(value):
+        try:
+            value = float(value)
+        except OverflowError as error:
+            raise ValueError("Route distances must be finite") from error
+        if not isfinite(value):
+            raise ValueError("Route distances must be finite")
+        return value
+
+    for customer in customers:
+        for field in ("x", "y"):
+            value = getattr(customer, field)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError("Coordinates must be ints or floats")
+            finite(value)
+
+    seen = set()
+    for index in route:
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError("Route indices must be integers")
+        if index <= 0 or index >= len(customers):
+            raise ValueError("Route index out of range")
+        if index in seen:
+            raise ValueError("Duplicate customer index")
+        seen.add(index)
+
+    def distance(a, b):
+        # Preserve small differences between large integer coordinates.
+        return finite(hypot(a.x - b.x, a.y - b.y))
+
+    leg_distances = []
+    outbound_distance, return_distance = 0.0, 0.0
+    previous = customers[0]
+    try:
+        for index in route:
+            customer = customers[index]
+            leg = distance(previous, customer)
+            leg_distances.append(leg)
+            outbound_distance = finite(outbound_distance + leg)
+            previous = customer
+        if route:
+            return_distance = distance(previous, customers[0])
+            leg_distances.append(return_distance)
+        total_distance = finite(outbound_distance + return_distance)
+    except OverflowError as error:
+        raise ValueError("Route distances must be finite") from error
+    return {
+        "leg_distances": leg_distances,
+        "outbound_distance": outbound_distance,
+        "return_distance": return_distance,
+        "total_distance": total_distance,
+    }
+
+
+def compute_route_load_profile(route, customers, capacity):
+    """Return ordered cumulative loads, total, remaining capacity, and feasibility.
+
+    Validate every demand, including depot and unvisited customers; ignore all
+    other customer fields. Invalid types raise TypeError; invalid values,
+    indices, duplicates, and nonfinite calculations raise ValueError.
+    Overloads are reported, not rejected.
+    """
+    customers = tuple(customers)
+    route = tuple(route)
+    if not customers:
+        raise ValueError("At least a depot is required")
+
+    def finite(value):
+        try:
+            value = float(value)
+        except OverflowError as error:
+            raise ValueError("Load values must be finite") from error
+        if not isfinite(value):
+            raise ValueError("Load values must be finite")
+        return value
+
+    if isinstance(capacity, bool) or not isinstance(capacity, (int, float)):
+        raise TypeError("Capacity must be an int or float")
+    finite(capacity)
+    if capacity <= 0:
+        raise ValueError("Capacity must be positive")
+    for customer in customers:
+        demand = customer.demand
+        if isinstance(demand, bool) or not isinstance(demand, (int, float)):
+            raise TypeError("Demand must be an int or float")
+        finite(demand)
+        if demand < 0:
+            raise ValueError("Demand must be nonnegative")
+    if customers[0].demand != 0:
+        raise ValueError("Depot demand must be zero")
+
+    seen = set()
+    cumulative_loads = []
+    load = 0
+    try:
+        for index in route:
+            if isinstance(index, bool) or not isinstance(index, int):
+                raise TypeError("Route indices must be integers")
+            if index <= 0 or index >= len(customers):
+                raise ValueError("Route index out of range")
+            if index in seen:
+                raise ValueError("Duplicate customer index")
+            seen.add(index)
+            # Preserve integer accumulation until the float output boundary.
+            load += customers[index].demand
+            cumulative_loads.append(finite(load))
+        total_load = finite(load)
+        remaining_capacity = finite(capacity - total_load)
+    except OverflowError as error:
+        raise ValueError("Load calculations must be finite") from error
+    return {
+        "cumulative_loads": cumulative_loads,
+        "total_load": total_load,
+        "remaining_capacity": remaining_capacity,
+        "feasible": total_load <= capacity,
     }
 
 

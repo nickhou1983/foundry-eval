@@ -488,6 +488,12 @@ def invocation_evidence(entries, span_id, policy=None):
             for part in message["parts"]:
                 if part["type"] == "tool_call":
                     collect(part, message["role"], span["spanId"])
+    first_chat_response_ids = set()
+    if chats:
+        for message in json.loads(chats[0][1].get("gen_ai.input.messages", "[]")):
+            for part in message.get("parts", []):
+                if part.get("type") == "tool_call_response" and isinstance(part.get("id"), str):
+                    first_chat_response_ids.add(part["id"])
     for span, metadata in chats:
         for key in ("gen_ai.input.messages", "gen_ai.output.messages"):
             for message in json.loads(metadata.get(key, "[]")):
@@ -497,6 +503,18 @@ def invocation_evidence(entries, span_id, policy=None):
                         collect(part, message["role"], span["spanId"])
 
     for call_id, (span, metadata) in tool_spans.items():
+        if (call_id not in calls and chats
+                and int(span["startTimeUnixNano"]) <= int(chats[0][0]["startTimeUnixNano"])
+                and call_id in first_chat_response_ids
+                and isinstance(metadata.get("gen_ai.tool.name"), str)
+                and metadata["gen_ai.tool.name"].strip()
+                and "gen_ai.tool.call.arguments" in metadata
+                and "gen_ai.tool.call.result" in metadata):
+            collect({
+                "type": "tool_call", "id": call_id,
+                "name": metadata["gen_ai.tool.name"],
+                "arguments": json.loads(metadata["gen_ai.tool.call.arguments"]),
+            }, "assistant", span["spanId"])
         if "gen_ai.tool.call.result" in metadata:
             result = json.loads(metadata["gen_ai.tool.call.result"])
             captured = responses.get(call_id)
